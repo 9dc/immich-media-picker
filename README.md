@@ -15,14 +15,33 @@ The project targets Android 14+ and takes advantage of Android 16's cloud search
 - API-key storage encrypted with AES-GCM using a non-exportable Android Keystore key
 - Immich sync-stream updates and deletions, with a periodic full-refresh fallback for restricted API keys
 - Immich v2 and v3 response compatibility
+- In-app activation diagnostics with a direct link to Android's Photo Picker settings
+- Optional one-tap DeviceConfig activation through Shizuku, with the exact ADB commands kept as a fallback
+- Read-only preview of thumbnail and original-file cache usage
 
 ## Platform limitation
 
-Android currently limits cloud media providers to apps nominated through its OEM pilot program. A self-installed build therefore needs a one-time ADB `device_config` override. This is an Android platform restriction, not an Immich restriction. See [Android's cloud media provider eligibility notes](https://developer.android.com/guide/topics/providers/cloud-media-provider#eligibility).
+Android currently limits cloud media providers to apps nominated through its OEM pilot program. A self-installed build therefore needs a one-time `device_config` override through Shizuku or ADB. This is an Android platform restriction, not an Immich restriction. See [Android's cloud media provider eligibility notes](https://developer.android.com/guide/topics/providers/cloud-media-provider#eligibility).
 
 Only one cloud media provider can be active per Android profile. Enabling this app may replace Google Photos or another current cloud provider until the override is removed.
 
-## Build and install
+## Install with Obtainium (recommended)
+
+[![Get it on Obtainium](https://raw.githubusercontent.com/ImranR98/Obtainium/main/assets/graphics/badge_obtainium.png)](https://apps.obtainium.imranr.dev/redirect.html?r=obtainium://add/https://github.com/9dc/immich-media-picker)
+
+Signed APKs are attached to versioned GitHub releases. Tap the button above on your Android device, confirm **Add** in Obtainium, then install the latest release. Obtainium will notify you when a newer release is available.
+
+Alternatively, open **Add App** in Obtainium and paste this repository URL:
+
+```text
+https://github.com/9dc/immich-media-picker
+```
+
+The repository and its releases are public, so no GitHub account or access token is required. Android may ask you to allow Obtainium to install unknown apps the first time. You can also [download the latest signed APK manually](https://github.com/9dc/immich-media-picker/releases/latest).
+
+The release and debug builds are separate Android apps. To move from a debug installation, install and configure the release first, switch the ADB allowlist to `io.github.immichmediapicker`, and make `io.github.immichmediapicker.cloudmedia` the active provider before uninstalling the debug app.
+
+## Build from source
 
 Requirements: JDK 17 and Android SDK 36.
 
@@ -33,33 +52,21 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 
 The debug application ID is `io.github.immichmediapicker.debug`; release builds use `io.github.immichmediapicker`.
 
-## Install with Obtainium
-
-Signed APKs are attached to versioned GitHub releases. Add this repository URL to Obtainium:
-
-```text
-https://github.com/9dc/immich-media-picker
-```
-
-Because the repository is private, create a fine-grained GitHub personal access token that can access this repository with read-only **Contents** permission. Paste it under Obtainium's **Settings → Source-specific settings → GitHub API token**, then add the repository URL. Keep the token private.
-
-The release and debug builds are separate Android apps. To move from a debug installation, install and configure the release first, switch the ADB allowlist to `io.github.immichmediapicker`, and make `io.github.immichmediapicker.cloudmedia` the active provider before uninstalling the debug app.
-
 ## Set up on an OPPO Find X9 Pro
 
 1. Open **Immich Media Picker**.
 2. Enter the Immich server URL and a dedicated API key, then tap **Connect**.
 3. Grant full photo and video access. This is optional for cloud access but required to prefer matching originals already on the phone.
-4. Enable Developer options and USB debugging (or Wireless debugging) in ColorOS.
-5. Copy the commands shown by the app and run them from a computer with ADB. The app inserts its exact debug or release package name automatically.
-6. Reboot, open the app, and tap **Test system picker**. Choose Immich in the Photo Picker's cloud-media settings if it is not selected automatically.
+4. For setup without a computer, [install and start Shizuku](https://shizuku.rikka.app/guide/setup/), tap **Activate with Shizuku**, and approve the request. Shizuku only needs to be running while the values are written.
+5. Alternatively, enable Developer options and USB debugging (or Wireless debugging) in ColorOS, copy the commands shown by the app, and run them from a computer with ADB. The app inserts its exact debug or release package name automatically.
+6. Restart the phone once. Open the app and check its activation status; tap **Photo Picker settings** to select Immich if necessary, then **Test system picker**.
 
 The Android 16 commands configure both DeviceConfig namespaces used by AOSP:
 
 ```bash
-adb shell device_config override mediaprovider allowed_cloud_providers io.github.immichmediapicker.debug
+adb shell device_config override mediaprovider allowed_cloud_providers io.github.immichmediapicker
 adb shell device_config override mediaprovider cloud_media_feature_enabled true
-adb shell device_config override storage_native_boot allowed_cloud_providers io.github.immichmediapicker.debug
+adb shell device_config override storage_native_boot allowed_cloud_providers io.github.immichmediapicker
 adb shell device_config override storage_native_boot cloud_media_feature_enabled true
 adb reboot
 ```
@@ -90,7 +97,7 @@ The app never embeds a key in source or BuildConfig, never logs it, and excludes
 
 The provider returns `CloudMediaProviderContract.MediaColumns.MEDIA_STORE_URI` when an Immich asset has an exact local filename and byte-size match. If Immich does not expose file size, a unique filename plus a capture-time match within two seconds is accepted. Android can then use the local item and suppress a duplicate cloud row.
 
-Remote preview cache is capped at 256 MiB and selected originals at 2 GiB, using least-recently-used eviction. Disconnecting removes the connection and both caches.
+Remote preview cache is capped at 256 MiB and selected originals at 2 GiB, using least-recently-used eviction. The setup screen shows current usage for each cache without exposing or modifying its files. Disconnecting removes the connection and both caches.
 
 ## Project layout
 
@@ -98,6 +105,7 @@ Remote preview cache is capped at 256 MiB and selected originals at 2 GiB, using
 - `data/ImmichRepository.kt` — paging, sync state, local-first opening, and disk caching
 - `local/LocalMediaIndex.kt` — permission-aware `MediaStore` matching
 - `provider/ImmichCloudMediaProvider.kt` — Android 14–16 cloud picker contract
-- `ui/SetupActivity.kt` — connection, permission, activation, and picker test UI
+- `activation/` — shared DeviceConfig values and the optional Shizuku user service
+- `ui/SetupActivity.kt` — connection, permission, activation diagnostics, cache usage, and picker test UI
 
 This project is not affiliated with or endorsed by Immich or OPPO.

@@ -123,6 +123,8 @@ class ImmichRepository private constructor(context: Context) {
         clearRuntimeCaches(clearFiles = false)
     }
 
+    fun cacheStats(): CacheStats = diskCache.stats()
+
     fun deletedSince(generation: Long): List<String> = syncState.deletedSince(generation)
 
     fun queryAssets(pageSize: Int, pageToken: String?): Page<ImmichAsset> {

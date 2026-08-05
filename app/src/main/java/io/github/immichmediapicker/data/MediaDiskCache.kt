@@ -50,6 +50,21 @@ class MediaDiskCache(context: Context) {
         root.deleteRecursively()
     }
 
+    fun stats(): CacheStats = CacheStats(
+        previews = areaStats(Area.PREVIEW),
+        originals = areaStats(Area.ORIGINAL),
+    )
+
+    private fun areaStats(area: Area): CacheAreaStats {
+        val usedBytes = File(root, area.directory)
+            .listFiles()
+            ?.asSequence()
+            ?.filter { it.isFile && !it.name.endsWith(".part") }
+            ?.sumOf { file -> runCatching { file.length() }.getOrDefault(0L) }
+            ?: 0L
+        return CacheAreaStats(usedBytes = usedBytes, maximumBytes = area.maximumBytes)
+    }
+
     private fun prune(directory: File, maximumBytes: Long, keep: File) {
         val files = directory.listFiles()?.filter { it.isFile && !it.name.endsWith(".part") }.orEmpty()
         var total = files.sumOf(File::length)
@@ -76,3 +91,13 @@ class MediaDiskCache(context: Context) {
         ORIGINAL("originals", 2L * 1024L * 1024L * 1024L),
     }
 }
+
+data class CacheStats(
+    val previews: CacheAreaStats,
+    val originals: CacheAreaStats,
+)
+
+data class CacheAreaStats(
+    val usedBytes: Long,
+    val maximumBytes: Long,
+)
