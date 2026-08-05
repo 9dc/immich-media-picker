@@ -1,0 +1,420 @@
+package io.github.immichmediapicker.provider
+
+import android.annotation.SuppressLint
+import android.content.ContentResolver
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.res.AssetFileDescriptor
+import android.database.Cursor
+import android.database.MatrixCursor
+import android.graphics.Point
+import android.os.Binder
+import android.os.Bundle
+import android.os.CancellationSignal
+import android.os.ParcelFileDescriptor
+import android.os.Process
+import android.provider.CloudMediaProvider
+import android.provider.CloudMediaProviderContract
+import android.util.Log
+import androidx.annotation.RequiresApi
+import androidx.core.net.toUri
+import io.github.immichmediapicker.data.ImmichAsset
+import io.github.immichmediapicker.data.ImmichRepository
+import io.github.immichmediapicker.data.Page
+import java.io.FileNotFoundException
+import java.util.concurrent.Executors
+
+@SuppressLint("InlinedApi") // CloudMediaProvider constants are inlined and safe on the Android 14 minimum.
+class ImmichCloudMediaProvider : CloudMediaProvider() {
+    private val repository: ImmichRepository
+        get() = ImmichRepository.get(requireNotNull(context))
+
+    override fun onCreate(): Boolean = context != null
+
+    override fun onGetMediaCollectionInfo(extras: Bundle): Bundle {
+        enforceSystemCaller()
+        if (repository.isConfigured) scheduleSyncCheck()
+        val launchIntent = context?.packageManager?.getLaunchIntentForPackage(requireNotNull(context).packageName)
+            ?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        return Bundle().apply {
+            putString(
+                CloudMediaProviderContract.MediaCollectionInfo.MEDIA_COLLECTION_ID,
+                repository.collectionId(),
+            )
+            putLong(
+                CloudMediaProviderContract.MediaCollectionInfo.LAST_MEDIA_SYNC_GENERATION,
+                repository.generation(),
+            )
+            putString(
+                CloudMediaProviderContract.MediaCollectionInfo.ACCOUNT_NAME,
+                repository.accountName(),
+            )
+            if (launchIntent != null) {
+                putParcelable(
+                    CloudMediaProviderContract.MediaCollectionInfo.ACCOUNT_CONFIGURATION_INTENT,
+                    launchIntent,
+                )
+            }
+        }
+    }
+
+    override fun onQueryMedia(extras: Bundle): Cursor {
+        enforceSystemCaller()
+        val albumId = extras.getString(CloudMediaProviderContract.EXTRA_ALBUM_ID)
+        val pageSize = extras.pageSize(DEFAULT_PAGE_SIZE)
+        val pageToken = extras.getString(CloudMediaProviderContract.EXTRA_PAGE_TOKEN)
+        val page = safelyQuery {
+            if (albumId == null) {
+                repository.queryAssets(pageSize, pageToken)
+            } else {
+                repository.queryAlbumAssets(albumId, pageSize, pageToken)
+            }
+        }
+        return mediaCursor(page).apply {
+            this.extras = collectionExtras(page.nextPageToken).apply {
+                putStringArrayList(
+                    ContentResolver.EXTRA_HONORED_ARGS,
+                    arrayListOf<String>().apply {
+                        add(CloudMediaProviderContract.EXTRA_PAGE_SIZE)
+                        add(CloudMediaProviderContract.EXTRA_PAGE_TOKEN)
+                        if (albumId != null) add(CloudMediaProviderContract.EXTRA_ALBUM_ID)
+                    },
+                )
+            }
+        }
+    }
+
+    override fun onQueryDeletedMedia(extras: Bundle): Cursor {
+        enforceSystemCaller()
+        val previousGeneration = extras.getLong(CloudMediaProviderContract.EXTRA_SYNC_GENERATION, 0L)
+        return MatrixCursor(arrayOf(CloudMediaProviderContract.MediaColumns.ID)).apply {
+            repository.deletedSince(previousGeneration).forEach { addRow(arrayOf(it)) }
+            this.extras = collectionExtras().apply {
+                putStringArrayList(
+                    ContentResolver.EXTRA_HONORED_ARGS,
+                    arrayListOf(CloudMediaProviderContract.EXTRA_SYNC_GENERATION),
+                )
+            }
+        }
+    }
+
+    override fun onQueryAlbums(extras: Bundle): Cursor {
+        enforceSystemCaller()
+        return MatrixCursor(ALBUM_PROJECTION).apply {
+            val albums = runCatching { if (repository.isConfigured) repository.albums() else emptyList() }
+                .onFailure(::logProviderFailure)
+                .getOrDefault(emptyList())
+            albums.forEach { album ->
+                val coverId = album.coverAssetId ?: return@forEach
+                addRow(arrayOf<Any?>(album.id, album.name, album.assetCount, coverId, album.updatedAtMillis))
+            }
+            this.extras = collectionExtras()
+        }
+    }
+
+    @RequiresApi(36)
+    override fun onGetCapabilities(): CloudMediaProviderContract.Capabilities {
+        enforceSystemCaller()
+        return CloudMediaProviderContract.Capabilities.Builder()
+            .setSearchEnabled(true)
+            .setMediaCategoriesEnabled(true)
+            .build()
+    }
+
+    @RequiresApi(36)
+    override fun onQueryMediaCategories(
+        parentCategoryId: String?,
+        extras: Bundle,
+        cancellationSignal: CancellationSignal?,
+    ): Cursor = MatrixCursor(MEDIA_CATEGORY_PROJECTION).apply {
+        enforceSystemCaller()
+        cancellationSignal?.throwIfCanceled()
+        if (parentCategoryId == null && repository.isConfigured) {
+            addRow(arrayOf(PEOPLE_CATEGORY_ID, "People", PEOPLE_AND_PETS_CATEGORY_TYPE, null, null, null, null))
+        }
+        this.extras = collectionExtras()
+    }
+
+    @RequiresApi(36)
+    override fun onQueryMediaSets(
+        mediaCategoryId: String,
+        extras: Bundle,
+        cancellationSignal: CancellationSignal?,
+    ): Cursor = MatrixCursor(MEDIA_SET_PROJECTION).apply {
+        enforceSystemCaller()
+        cancellationSignal?.throwIfCanceled()
+        if (mediaCategoryId == PEOPLE_CATEGORY_ID && repository.isConfigured) {
+            runCatching { repository.people() }
+                .onFailure(::logProviderFailure)
+                .getOrDefault(emptyList())
+                .forEach { person ->
+                    addRow(
+                        arrayOf(
+                            personMediaId(person.id),
+                            person.name,
+                            null,
+                            personMediaId(person.id),
+                        ),
+                    )
+                }
+        }
+        this.extras = collectionExtras()
+    }
+
+    @RequiresApi(36)
+    override fun onQueryMediaInMediaSet(
+        mediaSetId: String,
+        extras: Bundle,
+        cancellationSignal: CancellationSignal?,
+    ): Cursor {
+        enforceSystemCaller()
+        cancellationSignal?.throwIfCanceled()
+        val pageSize = extras.pageSize(SEARCH_PAGE_SIZE)
+        val pageToken = extras.getString(CloudMediaProviderContract.EXTRA_PAGE_TOKEN)
+        val personId = mediaSetId.removePrefix(ImmichRepository.PERSON_MEDIA_PREFIX)
+        val page = safelyQuery { repository.queryPersonAssets(personId, pageSize, pageToken) }
+        return mediaCursor(page).apply {
+            this.extras = pagedCollectionExtras(page.nextPageToken)
+        }
+    }
+
+    @RequiresApi(36)
+    override fun onQuerySearchSuggestions(
+        prefixText: String,
+        extras: Bundle,
+        cancellationSignal: CancellationSignal?,
+    ): Cursor = MatrixCursor(SEARCH_SUGGESTION_PROJECTION).apply {
+        enforceSystemCaller()
+        cancellationSignal?.throwIfCanceled()
+        runCatching {
+            if (repository.isConfigured) repository.searchPeople(prefixText).take(MAX_PEOPLE_SUGGESTIONS) else emptyList()
+        }.onFailure(::logProviderFailure).getOrDefault(emptyList()).forEach { person ->
+            val id = personMediaId(person.id)
+            addRow(arrayOf(id, person.name, FACE_SUGGESTION_TYPE, id))
+        }
+        this.extras = collectionExtras()
+    }
+
+    @RequiresApi(36)
+    override fun onSearchMedia(
+        suggestedMediaSetId: String,
+        fallbackSearchText: String?,
+        extras: Bundle,
+        cancellationSignal: CancellationSignal?,
+    ): Cursor {
+        enforceSystemCaller()
+        cancellationSignal?.throwIfCanceled()
+        val pageSize = extras.pageSize(SEARCH_PAGE_SIZE)
+        val pageToken = extras.getString(CloudMediaProviderContract.EXTRA_PAGE_TOKEN)
+        val page = if (suggestedMediaSetId.startsWith(ImmichRepository.PERSON_MEDIA_PREFIX)) {
+            safelyQuery {
+                repository.queryPersonAssets(
+                    suggestedMediaSetId.removePrefix(ImmichRepository.PERSON_MEDIA_PREFIX),
+                    pageSize,
+                    pageToken,
+                )
+            }
+        } else {
+            safelyQuery { repository.search(fallbackSearchText.orEmpty(), pageSize, pageToken) }
+        }
+        return mediaCursor(page).apply { this.extras = pagedCollectionExtras(page.nextPageToken) }
+    }
+
+    @RequiresApi(36)
+    override fun onSearchMedia(
+        searchText: String,
+        extras: Bundle,
+        cancellationSignal: CancellationSignal?,
+    ): Cursor {
+        enforceSystemCaller()
+        cancellationSignal?.throwIfCanceled()
+        val page = safelyQuery {
+            repository.search(
+                searchText,
+                extras.pageSize(SEARCH_PAGE_SIZE),
+                extras.getString(CloudMediaProviderContract.EXTRA_PAGE_TOKEN),
+            )
+        }
+        return mediaCursor(page).apply { this.extras = pagedCollectionExtras(page.nextPageToken) }
+    }
+
+    @Throws(FileNotFoundException::class)
+    override fun onOpenMedia(
+        mediaId: String,
+        extras: Bundle?,
+        cancellationSignal: CancellationSignal?,
+    ): ParcelFileDescriptor {
+        enforceSystemCaller()
+        cancellationSignal?.throwIfCanceled()
+        return try {
+            repository.openOriginal(mediaId, cancellationSignal)
+        } catch (error: Exception) {
+            if (error is FileNotFoundException) throw error
+            throw FileNotFoundException("Unable to open Immich media").apply { initCause(error) }
+        }
+    }
+
+    @Throws(FileNotFoundException::class)
+    override fun onOpenPreview(
+        mediaId: String,
+        size: Point,
+        extras: Bundle?,
+        cancellationSignal: CancellationSignal?,
+    ): AssetFileDescriptor {
+        enforceSystemCaller()
+        cancellationSignal?.throwIfCanceled()
+        val thumbnailOnly = extras?.getBoolean(
+            CloudMediaProviderContract.EXTRA_PREVIEW_THUMBNAIL,
+            false,
+        ) ?: false
+        return try {
+            repository.openPreview(mediaId, size, thumbnailOnly, cancellationSignal)
+        } catch (error: Exception) {
+            if (error is FileNotFoundException) throw error
+            throw FileNotFoundException("Unable to open Immich preview").apply { initCause(error) }
+        }
+    }
+
+    private fun mediaCursor(page: Page<ImmichAsset>): MatrixCursor = MatrixCursor(MEDIA_PROJECTION).apply {
+        page.items.forEach { asset ->
+            val localUri = runCatching { repository.localUri(asset) }.getOrNull()
+            addRow(
+                arrayOf<Any?>(
+                    asset.id,
+                    asset.mimeType,
+                    asset.dateTakenMillis,
+                    repository.generation(),
+                    asset.sizeBytes,
+                    asset.durationMillis.takeIf { it > 0L },
+                    if (asset.isFavorite) 1 else 0,
+                    asset.width.takeIf { it > 0 },
+                    asset.height.takeIf { it > 0 },
+                    asset.orientationDegrees.takeIf { it != 0 },
+                    standardMimeExtension(asset.mimeType),
+                    localUri?.toString(),
+                ),
+            )
+        }
+    }
+
+    private fun safelyQuery(block: () -> Page<ImmichAsset>): Page<ImmichAsset> {
+        if (!repository.isConfigured) return Page(emptyList(), null)
+        return runCatching(block).onFailure(::logProviderFailure).getOrDefault(Page(emptyList(), null))
+    }
+
+    private fun collectionExtras(nextPageToken: String? = null): Bundle = Bundle().apply {
+        putString(CloudMediaProviderContract.EXTRA_MEDIA_COLLECTION_ID, repository.collectionId())
+        if (nextPageToken != null) {
+            putString(CloudMediaProviderContract.EXTRA_PAGE_TOKEN, nextPageToken)
+        }
+    }
+
+    private fun pagedCollectionExtras(nextPageToken: String?): Bundle = collectionExtras(nextPageToken).apply {
+        putStringArrayList(
+            ContentResolver.EXTRA_HONORED_ARGS,
+            arrayListOf(
+                CloudMediaProviderContract.EXTRA_PAGE_SIZE,
+                CloudMediaProviderContract.EXTRA_PAGE_TOKEN,
+            ),
+        )
+    }
+
+    private fun scheduleSyncCheck() {
+        val repo = repository
+        val resolver = context?.contentResolver ?: return
+        val notifyUri = "content://${requireNotNull(context).packageName}.cloudmedia".toUri()
+        SYNC_EXECUTOR.execute {
+            if (runCatching { repo.pollChanges() }.getOrDefault(false)) {
+                resolver.notifyChange(notifyUri, null)
+            }
+        }
+    }
+
+    private fun Bundle.pageSize(default: Int): Int =
+        getInt(CloudMediaProviderContract.EXTRA_PAGE_SIZE, default).takeIf { it > 0 }?.coerceAtMost(1_000) ?: default
+
+    private fun personMediaId(personId: String) = ImmichRepository.PERSON_MEDIA_PREFIX + personId
+
+    private fun standardMimeExtension(mimeType: String): Int = when (mimeType.lowercase()) {
+        "image/gif" -> CloudMediaProviderContract.MediaColumns.STANDARD_MIME_TYPE_EXTENSION_GIF
+        else -> CloudMediaProviderContract.MediaColumns.STANDARD_MIME_TYPE_EXTENSION_NONE
+    }
+
+    private fun enforceSystemCaller() {
+        if (Binder.getCallingUid() == Process.myUid()) return
+        val permission = context?.checkCallingPermission(
+            CloudMediaProviderContract.MANAGE_CLOUD_MEDIA_PROVIDERS_PERMISSION,
+        ) ?: PackageManager.PERMISSION_DENIED
+        if (permission != PackageManager.PERMISSION_GRANTED) {
+            throw SecurityException("Only Android's system Photo Picker may access this provider")
+        }
+    }
+
+    private fun logProviderFailure(error: Throwable) {
+        Log.w(TAG, "Provider request failed: ${error.javaClass.simpleName}")
+    }
+
+    private companion object {
+        const val TAG = "ImmichCloudProvider"
+        const val DEFAULT_PAGE_SIZE = 500
+        const val SEARCH_PAGE_SIZE = 100
+        const val MAX_PEOPLE_SUGGESTIONS = 20
+        const val PEOPLE_CATEGORY_ID = "immich:people"
+        const val PEOPLE_AND_PETS_CATEGORY_TYPE = "com.android.providers.media.MEDIA_CATEGORY_TYPE_PEOPLE_AND_PETS"
+        const val FACE_SUGGESTION_TYPE = "com.android.providers.media.SEARCH_SUGGESTION_FACE"
+
+        val SYNC_EXECUTOR = Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "immich-picker-sync").apply { isDaemon = true }
+        }
+
+        val MEDIA_PROJECTION = arrayOf(
+            CloudMediaProviderContract.MediaColumns.ID,
+            CloudMediaProviderContract.MediaColumns.MIME_TYPE,
+            CloudMediaProviderContract.MediaColumns.DATE_TAKEN_MILLIS,
+            CloudMediaProviderContract.MediaColumns.SYNC_GENERATION,
+            CloudMediaProviderContract.MediaColumns.SIZE_BYTES,
+            CloudMediaProviderContract.MediaColumns.DURATION_MILLIS,
+            CloudMediaProviderContract.MediaColumns.IS_FAVORITE,
+            CloudMediaProviderContract.MediaColumns.WIDTH,
+            CloudMediaProviderContract.MediaColumns.HEIGHT,
+            CloudMediaProviderContract.MediaColumns.ORIENTATION,
+            CloudMediaProviderContract.MediaColumns.STANDARD_MIME_TYPE_EXTENSION,
+            CloudMediaProviderContract.MediaColumns.MEDIA_STORE_URI,
+        )
+
+        val ALBUM_PROJECTION = arrayOf(
+            CloudMediaProviderContract.AlbumColumns.ID,
+            CloudMediaProviderContract.AlbumColumns.DISPLAY_NAME,
+            CloudMediaProviderContract.AlbumColumns.MEDIA_COUNT,
+            CloudMediaProviderContract.AlbumColumns.MEDIA_COVER_ID,
+            CloudMediaProviderContract.AlbumColumns.DATE_TAKEN_MILLIS,
+        )
+
+        @RequiresApi(36)
+        val MEDIA_CATEGORY_PROJECTION = arrayOf(
+            CloudMediaProviderContract.MediaCategoryColumns.ID,
+            CloudMediaProviderContract.MediaCategoryColumns.DISPLAY_NAME,
+            CloudMediaProviderContract.MediaCategoryColumns.MEDIA_CATEGORY_TYPE,
+            CloudMediaProviderContract.MediaCategoryColumns.MEDIA_COVER_ID1,
+            CloudMediaProviderContract.MediaCategoryColumns.MEDIA_COVER_ID2,
+            CloudMediaProviderContract.MediaCategoryColumns.MEDIA_COVER_ID3,
+            CloudMediaProviderContract.MediaCategoryColumns.MEDIA_COVER_ID4,
+        )
+
+        @RequiresApi(36)
+        val MEDIA_SET_PROJECTION = arrayOf(
+            CloudMediaProviderContract.MediaSetColumns.ID,
+            CloudMediaProviderContract.MediaSetColumns.DISPLAY_NAME,
+            CloudMediaProviderContract.MediaSetColumns.MEDIA_COUNT,
+            CloudMediaProviderContract.MediaSetColumns.MEDIA_COVER_ID,
+        )
+
+        @RequiresApi(36)
+        val SEARCH_SUGGESTION_PROJECTION = arrayOf(
+            CloudMediaProviderContract.SearchSuggestionColumns.MEDIA_SET_ID,
+            CloudMediaProviderContract.SearchSuggestionColumns.DISPLAY_TEXT,
+            CloudMediaProviderContract.SearchSuggestionColumns.TYPE,
+            CloudMediaProviderContract.SearchSuggestionColumns.MEDIA_COVER_ID,
+        )
+    }
+}

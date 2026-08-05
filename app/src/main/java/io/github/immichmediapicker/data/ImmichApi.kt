@@ -1,0 +1,294 @@
+package io.github.immichmediapicker.data
+
+import android.content.Context
+import android.os.CancellationSignal
+import okhttp3.Cache
+import okhttp3.HttpUrl
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.io.IOException
+import java.util.concurrent.TimeUnit
+
+class ImmichApi(context: Context) {
+    private val client = OkHttpClient.Builder()
+        .cache(Cache(File(context.applicationContext.cacheDir, "immich_http"), HTTP_CACHE_BYTES))
+        .addNetworkInterceptor { chain ->
+            val request = chain.request()
+            val auth = request.tag(ImmichRequestAuth::class.java)
+            val authenticated = request.newBuilder().removeHeader("x-api-key").apply {
+                if (auth != null && request.url.hasSameOrigin(auth.origin)) {
+                    header("x-api-key", auth.apiKey)
+                }
+            }.build()
+            chain.proceed(authenticated)
+        }
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(45, TimeUnit.SECONDS)
+        .writeTimeout(30, TimeUnit.SECONDS)
+        .callTimeout(60, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
+        .build()
+
+    fun probe(serverUrlInput: String, apiKeyInput: String): Pair<String, ConnectionInfo> {
+        val serverUrl = ImmichUrl.normalize(serverUrlInput)
+        val apiKey = apiKeyInput.trim()
+        require(apiKey.isNotEmpty()) { "Enter an Immich API key" }
+        val temporary = ImmichConfig(serverUrl, apiKey, "", "", "")
+        val versionJson = executeJson(
+            Request.Builder().url(ImmichUrl.endpoint(serverUrl, "server", "version")).get(),
+            temporary,
+        )
+        val userJson = executeJson(
+            Request.Builder().url(ImmichUrl.endpoint(serverUrl, "users", "me")).get(),
+            temporary,
+        )
+        return serverUrl to ImmichJson.parseConnection(userJson, versionJson)
+    }
+
+    fun assets(
+        config: ImmichConfig,
+        pageToken: String?,
+        pageSize: Int,
+        albumId: String? = null,
+        personId: String? = null,
+    ): Page<ImmichAsset> {
+        val page = pageToken?.toIntOrNull()?.coerceAtLeast(1) ?: 1
+        val size = pageSize.coerceIn(1, 1_000)
+        val body = JSONObject()
+            .put("page", page)
+            .put("size", size)
+            .put("order", "desc")
+            .put("withExif", true)
+        if (albumId != null) body.put("albumIds", JSONArray().put(albumId))
+        if (personId != null) body.put("personIds", JSONArray().put(personId))
+        val json = executeJson(
+            Request.Builder()
+                .url(ImmichUrl.endpoint(config.serverUrl, "search", "metadata"))
+                .post(body.toString().jsonBody()),
+            config,
+        )
+        return ImmichJson.parseAssetPage(json, page, size)
+    }
+
+    fun smartSearch(
+        config: ImmichConfig,
+        query: String,
+        pageToken: String?,
+        pageSize: Int,
+    ): Page<ImmichAsset> {
+        val page = pageToken?.toIntOrNull()?.coerceAtLeast(1) ?: 1
+        val size = pageSize.coerceIn(1, 1_000)
+        val body = JSONObject()
+            .put("query", query)
+            .put("page", page)
+            .put("size", size)
+            .put("withExif", true)
+        val json = executeJson(
+            Request.Builder()
+                .url(ImmichUrl.endpoint(config.serverUrl, "search", "smart"))
+                .post(body.toString().jsonBody()),
+            config,
+            timeoutSeconds = 3,
+        )
+        return ImmichJson.parseAssetPage(json, page, size)
+    }
+
+    fun albums(config: ImmichConfig): List<ImmichAlbum> {
+        val json = executeJson(
+            Request.Builder().url(ImmichUrl.endpoint(config.serverUrl, "albums")).get(),
+            config,
+        )
+        return ImmichJson.parseAlbums(json)
+    }
+
+    fun people(config: ImmichConfig): List<ImmichPerson> {
+        val url = ImmichUrl.endpoint(config.serverUrl, "people").newBuilder()
+            .addQueryParameter("page", "1")
+            .addQueryParameter("size", "1000")
+            .build()
+        val json = executeJson(Request.Builder().url(url).get(), config)
+        return ImmichJson.parsePeople(json)
+    }
+
+    fun searchPeople(config: ImmichConfig, name: String): List<ImmichPerson> {
+        val url = ImmichUrl.endpoint(config.serverUrl, "search", "person").newBuilder()
+            .addQueryParameter("name", name)
+            .build()
+        val json = executeJson(Request.Builder().url(url).get(), config, timeoutSeconds = 3)
+        return ImmichJson.parsePeople(json)
+    }
+
+    fun asset(config: ImmichConfig, assetId: String): ImmichAsset? {
+        val json = executeJson(
+            Request.Builder().url(ImmichUrl.endpoint(config.serverUrl, "assets", assetId)).get(),
+            config,
+        )
+        return ImmichJson.parseAsset(json)
+    }
+
+    fun sync(config: ImmichConfig): SyncDelta {
+        val body = JSONObject().put(
+            "types",
+            JSONArray(
+                listOf(
+                    "AssetsV1",
+                    "AlbumsV1",
+                    "AlbumToAssetsV1",
+                    "PeopleV1",
+                    "AssetFacesV1",
+                ),
+            ),
+        )
+        val lines = executeText(
+            Request.Builder()
+                .url(ImmichUrl.endpoint(config.serverUrl, "sync", "stream"))
+                .post(body.toString().jsonBody()),
+            config,
+            timeoutSeconds = 8,
+        )
+        return ImmichJson.parseSyncStream(lines)
+    }
+
+    fun acknowledge(config: ImmichConfig, acknowledgements: List<String>) {
+        acknowledgements.chunked(1_000).forEach { chunk ->
+            val body = JSONObject().put("acks", JSONArray(chunk))
+            executeText(
+                Request.Builder()
+                    .url(ImmichUrl.endpoint(config.serverUrl, "sync", "ack"))
+                    .post(body.toString().jsonBody()),
+                config,
+            )
+        }
+    }
+
+    fun downloadOriginal(
+        config: ImmichConfig,
+        assetId: String,
+        destination: File,
+        cancellationSignal: CancellationSignal?,
+    ) {
+        download(
+            Request.Builder().url(ImmichUrl.endpoint(config.serverUrl, "assets", assetId, "original")).get(),
+            config,
+            destination,
+            cancellationSignal,
+        )
+    }
+
+    fun downloadPreview(
+        config: ImmichConfig,
+        assetId: String,
+        size: String,
+        destination: File,
+        cancellationSignal: CancellationSignal?,
+    ) {
+        val url = ImmichUrl.endpoint(config.serverUrl, "assets", assetId, "thumbnail").newBuilder()
+            .addQueryParameter("size", size)
+            .build()
+        download(Request.Builder().url(url).get(), config, destination, cancellationSignal)
+    }
+
+    fun downloadPersonThumbnail(
+        config: ImmichConfig,
+        personId: String,
+        destination: File,
+        cancellationSignal: CancellationSignal?,
+    ) {
+        download(
+            Request.Builder().url(ImmichUrl.endpoint(config.serverUrl, "people", personId, "thumbnail")).get(),
+            config,
+            destination,
+            cancellationSignal,
+        )
+    }
+
+    private fun executeJson(
+        request: Request.Builder,
+        config: ImmichConfig,
+        timeoutSeconds: Long? = null,
+    ): String = executeText(
+        request.header("Accept", "application/json"),
+        config,
+        timeoutSeconds,
+    )
+
+    private fun executeText(
+        request: Request.Builder,
+        config: ImmichConfig,
+        timeoutSeconds: Long? = null,
+    ): String {
+        val call = client.newCall(authenticated(request, config).build())
+        if (timeoutSeconds != null) call.timeout().timeout(timeoutSeconds, TimeUnit.SECONDS)
+        call.execute().use { response ->
+            val body = response.body?.string().orEmpty()
+            if (!response.isSuccessful) {
+                throw ImmichApiException(
+                    response.code,
+                    ImmichJson.parseError(body, "Immich returned HTTP ${response.code}"),
+                )
+            }
+            return body
+        }
+    }
+
+    private fun download(
+        request: Request.Builder,
+        config: ImmichConfig,
+        destination: File,
+        cancellationSignal: CancellationSignal?,
+    ) {
+        cancellationSignal?.throwIfCanceled()
+        val call = client.newCall(authenticated(request.header("Accept", "*/*"), config).build())
+        cancellationSignal?.setOnCancelListener(call::cancel)
+        try {
+            call.execute().use { response ->
+                if (!response.isSuccessful) {
+                    val error = response.body?.string().orEmpty()
+                    throw ImmichApiException(
+                        response.code,
+                        ImmichJson.parseError(error, "Immich returned HTTP ${response.code}"),
+                    )
+                }
+                val body = response.body ?: throw IOException("Immich returned an empty media response")
+                destination.parentFile?.mkdirs()
+                body.byteStream().use { input ->
+                    destination.outputStream().buffered().use { output ->
+                        val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+                        while (true) {
+                            cancellationSignal?.throwIfCanceled()
+                            val read = input.read(buffer)
+                            if (read < 0) break
+                            output.write(buffer, 0, read)
+                        }
+                    }
+                }
+            }
+        } finally {
+            cancellationSignal?.setOnCancelListener(null)
+        }
+    }
+
+    private fun authenticated(request: Request.Builder, config: ImmichConfig): Request.Builder = request
+        .tag(
+            ImmichRequestAuth::class.java,
+            ImmichRequestAuth(ImmichUrl.endpoint(config.serverUrl), config.apiKey),
+        )
+        .header("User-Agent", "ImmichMediaPicker/0.1 Android")
+
+    private fun HttpUrl.hasSameOrigin(other: HttpUrl): Boolean =
+        scheme == other.scheme && host == other.host && port == other.port
+
+    private fun String.jsonBody() = toRequestBody(JSON_MEDIA_TYPE)
+
+    private companion object {
+        val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+        const val HTTP_CACHE_BYTES = 128L * 1024L * 1024L
+    }
+
+    private data class ImmichRequestAuth(val origin: HttpUrl, val apiKey: String)
+}

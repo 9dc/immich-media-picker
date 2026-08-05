@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Immich Media Picker</string>
+    <string name="app_tagline">Your Immich library in Android’s system photo picker</string>
+    <string name="connection_title">Immich connection</string>
+    <string name="server_url">Server URL</string>
+    <string name="server_url_example">https://immich.example.com</string>
+    <string name="api_key">API key</string>
+    <string name="api_key_helper">Stored with Android Keystore encryption. It is never written to logs.</string>
+    <string name="connect">Connect</string>
+    <string name="disconnect">Disconnect</string>
+    <string name="disconnect_confirmation">Remove the encrypted Immich connection and cached cloud media from this phone?</string>
+    <string name="connecting">Connecting…</string>
+    <string name="not_connected">Not connected</string>
+    <string name="connection_ready">Connected as %1$s\nImmich %2$s</string>
+    <string name="connection_failed">Could not connect: %1$s</string>
+    <string name="https_warning">This URL uses unencrypted HTTP. Continue only on a trusted private network.</string>
+    <string name="local_title">Prefer local originals</string>
+    <string name="local_explanation">Allow full photo and video access so matching files already on this phone are returned through MediaStore instead of downloaded again.</string>
+    <string name="grant_media_access">Grant media access</string>
+    <string name="media_access_granted">Full photo and video access granted</string>
+    <string name="media_access_missing">Full access not granted; Immich copies will still work over the network</string>
+    <string name="activation_title">Enable the cloud provider</string>
+    <string name="activation_explanation">Android currently requires an OEM allowlist. On your OPPO Find X9 Pro, enable Developer options and USB or wireless debugging, then run these commands once:</string>
+    <string name="copy_commands">Copy commands</string>
+    <string name="commands_copied">ADB commands copied</string>
+    <string name="open_picker">Test system picker</string>
+    <string name="activation_footer">After running the commands, reboot if Immich does not appear under Photo Picker settings. Android allows only one active cloud provider per profile.</string>
+    <string name="features_title">Available in the picker</string>
+    <string name="features_summary">Timeline and albums on Android 14+ • smart search and people on Android 16 • photos and videos downloaded only when selected</string>
+    <string name="security_note">For least privilege, give the Immich API key asset.read, asset.view, asset.download, album.read, person.read and user.read. Sync permissions are optional but recommended.</string>
+    <string name="refresh">Refresh library</string>
+    <string name="refresh_requested">Library refresh requested</string>
+    <string name="picker_unavailable">The system Photo Picker is unavailable</string>
+</resources>

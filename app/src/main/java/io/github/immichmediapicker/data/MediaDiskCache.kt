@@ -1,0 +1,78 @@
+package io.github.immichmediapicker.data
+
+import android.content.Context
+import android.os.CancellationSignal
+import java.io.File
+import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
+
+class MediaDiskCache(context: Context) {
+    private val root = File(context.applicationContext.cacheDir, "immich_media")
+    private val locks = ConcurrentHashMap<String, Any>()
+
+    fun getOrDownload(
+        area: Area,
+        key: String,
+        cancellationSignal: CancellationSignal?,
+        download: (File) -> Unit,
+    ): File {
+        val directory = File(root, area.directory).apply { mkdirs() }
+        val target = File(directory, key.sha256())
+        if (target.isUsable()) return target.touchForLru()
+        val lock = locks.getOrPut("${area.directory}:$key") { Any() }
+        try {
+            synchronized(lock) {
+                if (target.isUsable()) return target.touchForLru()
+                cancellationSignal?.throwIfCanceled()
+                val temporary = File(directory, "${target.name}.${System.nanoTime()}.part")
+                if (temporary.exists()) temporary.delete()
+                try {
+                    download(temporary)
+                    check(temporary.isUsable()) { "Immich returned an empty media file" }
+                    if (!temporary.renameTo(target)) {
+                        temporary.copyTo(target, overwrite = true)
+                        temporary.delete()
+                    }
+                    target.touchForLru()
+                    prune(directory, area.maximumBytes, target)
+                    return target
+                } catch (error: Throwable) {
+                    temporary.delete()
+                    throw error
+                }
+            }
+        } finally {
+            locks.remove("${area.directory}:$key", lock)
+        }
+    }
+
+    fun clear() {
+        root.deleteRecursively()
+    }
+
+    private fun prune(directory: File, maximumBytes: Long, keep: File) {
+        val files = directory.listFiles()?.filter { it.isFile && !it.name.endsWith(".part") }.orEmpty()
+        var total = files.sumOf(File::length)
+        if (total <= maximumBytes) return
+        files.sortedBy(File::lastModified).forEach { file ->
+            if (total <= maximumBytes) return
+            if (file != keep) {
+                val length = file.length()
+                if (file.delete()) total -= length
+            }
+        }
+    }
+
+    private fun File.isUsable() = isFile && length() > 0L
+
+    private fun File.touchForLru(): File = apply { setLastModified(System.currentTimeMillis()) }
+
+    private fun String.sha256(): String = MessageDigest.getInstance("SHA-256")
+        .digest(toByteArray(Charsets.UTF_8))
+        .joinToString("") { "%02x".format(it) }
+
+    enum class Area(val directory: String, val maximumBytes: Long) {
+        PREVIEW("previews", 256L * 1024L * 1024L),
+        ORIGINAL("originals", 2L * 1024L * 1024L * 1024L),
+    }
+}

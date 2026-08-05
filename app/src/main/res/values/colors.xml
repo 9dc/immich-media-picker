@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="brand_primary">#4255D4</color>
+    <color name="brand_primary_dark">#B9C3FF</color>
+    <color name="brand_secondary">#006C4C</color>
+    <color name="launcher_background">#F6F7FF</color>
+</resources>
