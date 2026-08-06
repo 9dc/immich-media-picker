@@ -71,6 +71,7 @@ class ImmichApi(context: Context) {
                 .url(ImmichUrl.endpoint(config.serverUrl, "search", "metadata"))
                 .post(body.toString().jsonBody()),
             config,
+            timeoutSeconds = ASSET_QUERY_TIMEOUT_SECONDS,
         )
         return ImmichJson.parseAssetPage(json, page, size)
     }
@@ -102,6 +103,7 @@ class ImmichApi(context: Context) {
         val json = executeJson(
             Request.Builder().url(ImmichUrl.endpoint(config.serverUrl, "albums")).get(),
             config,
+            timeoutSeconds = METADATA_QUERY_TIMEOUT_SECONDS,
         )
         return ImmichJson.parseAlbums(json)
     }
@@ -111,7 +113,11 @@ class ImmichApi(context: Context) {
             .addQueryParameter("page", "1")
             .addQueryParameter("size", "1000")
             .build()
-        val json = executeJson(Request.Builder().url(url).get(), config)
+        val json = executeJson(
+            Request.Builder().url(url).get(),
+            config,
+            timeoutSeconds = METADATA_QUERY_TIMEOUT_SECONDS,
+        )
         return ImmichJson.parsePeople(json)
     }
 
@@ -288,6 +294,8 @@ class ImmichApi(context: Context) {
     private companion object {
         val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         const val HTTP_CACHE_BYTES = 128L * 1024L * 1024L
+        const val METADATA_QUERY_TIMEOUT_SECONDS = 4L
+        const val ASSET_QUERY_TIMEOUT_SECONDS = METADATA_QUERY_TIMEOUT_SECONDS
     }
 
     private data class ImmichRequestAuth(val origin: HttpUrl, val apiKey: String)

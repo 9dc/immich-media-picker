@@ -25,6 +25,10 @@ class ImmichRepository private constructor(context: Context) {
     private val assetsById = ConcurrentHashMap<String, ImmichAsset>()
     private val pollLock = Any()
     private val cacheLock = Any()
+    private val remoteQueries = RemoteQueryGate(
+        retryDelayMillis = REMOTE_QUERY_RETRY_DELAY_MS,
+        shouldBackOff = ::isReachabilityFailure,
+    )
 
     @Volatile
     private var albumCache: Timed<List<ImmichAlbum>>? = null
@@ -42,6 +46,7 @@ class ImmichRepository private constructor(context: Context) {
         val (normalizedUrl, info) = api.probe(serverUrl, apiKey)
         credentials.save(normalizedUrl, apiKey.trim(), info)
         syncState.reset()
+        remoteQueries.reset()
         clearRuntimeCaches(clearFiles = true)
         return credentials.load() ?: error("The encrypted Immich connection could not be read back")
     }
@@ -49,6 +54,7 @@ class ImmichRepository private constructor(context: Context) {
     fun disconnect() {
         credentials.clear()
         syncState.reset()
+        remoteQueries.reset()
         clearRuntimeCaches(clearFiles = true)
     }
 
@@ -118,6 +124,7 @@ class ImmichRepository private constructor(context: Context) {
     }
 
     fun forceFullRefresh() {
+        remoteQueries.reset()
         syncState.bumpCollectionEpoch()
         syncState.lastFallbackRefreshMillis = System.currentTimeMillis()
         clearRuntimeCaches(clearFiles = false)
@@ -128,38 +135,38 @@ class ImmichRepository private constructor(context: Context) {
     fun deletedSince(generation: Long): List<String> = syncState.deletedSince(generation)
 
     fun queryAssets(pageSize: Int, pageToken: String?): Page<ImmichAsset> {
-        val page = api.assets(requireConfig(), pageToken, pageSize)
+        val page = remoteQueries.query { api.assets(requireConfig(), pageToken, pageSize) }
         remember(page.items)
         return page
     }
 
     fun queryAlbumAssets(albumId: String, pageSize: Int, pageToken: String?): Page<ImmichAsset> {
-        val page = api.assets(requireConfig(), pageToken, pageSize, albumId = albumId)
+        val page = remoteQueries.query { api.assets(requireConfig(), pageToken, pageSize, albumId = albumId) }
         remember(page.items)
         return page
     }
 
     fun queryPersonAssets(personId: String, pageSize: Int, pageToken: String?): Page<ImmichAsset> {
-        val page = api.assets(requireConfig(), pageToken, pageSize, personId = personId)
+        val page = remoteQueries.query { api.assets(requireConfig(), pageToken, pageSize, personId = personId) }
         remember(page.items)
         return page
     }
 
     fun search(query: String, pageSize: Int, pageToken: String?): Page<ImmichAsset> {
         if (query.isBlank()) return Page(emptyList(), null)
-        val page = api.smartSearch(requireConfig(), query.trim(), pageToken, pageSize)
+        val page = remoteQueries.query { api.smartSearch(requireConfig(), query.trim(), pageToken, pageSize) }
         remember(page.items)
         return page
     }
 
     fun albums(): List<ImmichAlbum> = cached(albumCache) ?: synchronized(cacheLock) {
-        cached(albumCache) ?: api.albums(requireConfig()).also {
+        cached(albumCache) ?: remoteQueries.query { api.albums(requireConfig()) }.also {
             albumCache = Timed(System.currentTimeMillis(), it)
         }
     }
 
     fun people(): List<ImmichPerson> = cached(peopleCache) ?: synchronized(cacheLock) {
-        cached(peopleCache) ?: api.people(requireConfig()).also {
+        cached(peopleCache) ?: remoteQueries.query { api.people(requireConfig()) }.also {
             peopleCache = Timed(System.currentTimeMillis(), it)
         }
     }
@@ -167,7 +174,7 @@ class ImmichRepository private constructor(context: Context) {
     fun searchPeople(prefix: String): List<ImmichPerson> {
         if (prefix.isBlank()) return people()
         return try {
-            api.searchPeople(requireConfig(), prefix.trim())
+            remoteQueries.query { api.searchPeople(requireConfig(), prefix.trim()) }
         } catch (error: ImmichApiException) {
             if (error.statusCode == 404) {
                 people().filter { it.name.contains(prefix, ignoreCase = true) }
@@ -261,6 +268,12 @@ class ImmichRepository private constructor(context: Context) {
     private fun requireConfig(): ImmichConfig = credentials.load()
         ?: throw IllegalStateException("Connect an Immich server in the app first")
 
+    private fun isReachabilityFailure(error: Exception): Boolean = when (error) {
+        is IOException -> true
+        is ImmichApiException -> error.statusCode == 408 || error.statusCode == 429 || error.statusCode >= 500
+        else -> false
+    }
+
     private fun <T> cached(value: Timed<T>?): T? = value
         ?.takeIf { System.currentTimeMillis() - it.createdAtMillis < METADATA_CACHE_TTL_MS }
         ?.value
@@ -276,7 +289,6 @@ class ImmichRepository private constructor(context: Context) {
         assetsById.clear()
         albumCache = null
         peopleCache = null
-        localMedia.invalidate()
         if (clearFiles) diskCache.clear()
     }
 
@@ -288,6 +300,7 @@ class ImmichRepository private constructor(context: Context) {
         private const val SYNC_POLL_INTERVAL_MS = 30_000L
         private const val FALLBACK_REFRESH_INTERVAL_MS = 15L * 60L * 1_000L
         private const val METADATA_CACHE_TTL_MS = 5L * 60L * 1_000L
+        private const val REMOTE_QUERY_RETRY_DELAY_MS = 30_000L
 
         @Volatile
         private var instance: ImmichRepository? = null

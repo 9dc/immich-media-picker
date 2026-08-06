@@ -21,11 +21,15 @@ import androidx.core.net.toUri
 import io.github.immichmediapicker.data.ImmichAsset
 import io.github.immichmediapicker.data.ImmichRepository
 import io.github.immichmediapicker.data.Page
+import io.github.immichmediapicker.data.RemoteQueryDeferredException
 import java.io.FileNotFoundException
 import java.util.concurrent.Executors
 
 @SuppressLint("InlinedApi") // CloudMediaProvider constants are inlined and safe on the Android 14 minimum.
 class ImmichCloudMediaProvider : CloudMediaProvider() {
+    @Volatile
+    private var advertisedCollection: CollectionVersion? = null
+
     private val repository: ImmichRepository
         get() = ImmichRepository.get(requireNotNull(context))
 
@@ -33,17 +37,17 @@ class ImmichCloudMediaProvider : CloudMediaProvider() {
 
     override fun onGetMediaCollectionInfo(extras: Bundle): Bundle {
         enforceSystemCaller()
-        if (repository.isConfigured) scheduleSyncCheck()
+        val collection = currentCollection().also { advertisedCollection = it }
         val launchIntent = context?.packageManager?.getLaunchIntentForPackage(requireNotNull(context).packageName)
             ?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        return Bundle().apply {
+        val result = Bundle().apply {
             putString(
                 CloudMediaProviderContract.MediaCollectionInfo.MEDIA_COLLECTION_ID,
-                repository.collectionId(),
+                collection.id,
             )
             putLong(
                 CloudMediaProviderContract.MediaCollectionInfo.LAST_MEDIA_SYNC_GENERATION,
-                repository.generation(),
+                collection.generation,
             )
             putString(
                 CloudMediaProviderContract.MediaCollectionInfo.ACCOUNT_NAME,
@@ -56,6 +60,8 @@ class ImmichCloudMediaProvider : CloudMediaProvider() {
                 )
             }
         }
+        if (repository.isConfigured) scheduleSyncCheck()
+        return result
     }
 
     override fun onQueryMedia(extras: Bundle): Cursor {
@@ -63,6 +69,7 @@ class ImmichCloudMediaProvider : CloudMediaProvider() {
         val albumId = extras.getString(CloudMediaProviderContract.EXTRA_ALBUM_ID)
         val pageSize = extras.pageSize(DEFAULT_PAGE_SIZE)
         val pageToken = extras.getString(CloudMediaProviderContract.EXTRA_PAGE_TOKEN)
+        val collection = queryCollection()
         val page = safelyQuery {
             if (albumId == null) {
                 repository.queryAssets(pageSize, pageToken)
@@ -70,8 +77,8 @@ class ImmichCloudMediaProvider : CloudMediaProvider() {
                 repository.queryAlbumAssets(albumId, pageSize, pageToken)
             }
         }
-        return mediaCursor(page).apply {
-            this.extras = collectionExtras(page.nextPageToken).apply {
+        return mediaCursor(page, collection.generation).apply {
+            this.extras = collectionExtras(collection.id, page.nextPageToken).apply {
                 putStringArrayList(
                     ContentResolver.EXTRA_HONORED_ARGS,
                     arrayListOf<String>().apply {
@@ -86,10 +93,11 @@ class ImmichCloudMediaProvider : CloudMediaProvider() {
 
     override fun onQueryDeletedMedia(extras: Bundle): Cursor {
         enforceSystemCaller()
+        val collection = queryCollection()
         val previousGeneration = extras.getLong(CloudMediaProviderContract.EXTRA_SYNC_GENERATION, 0L)
         return MatrixCursor(arrayOf(CloudMediaProviderContract.MediaColumns.ID)).apply {
             repository.deletedSince(previousGeneration).forEach { addRow(arrayOf(it)) }
-            this.extras = collectionExtras().apply {
+            this.extras = collectionExtras(collection.id).apply {
                 putStringArrayList(
                     ContentResolver.EXTRA_HONORED_ARGS,
                     arrayListOf(CloudMediaProviderContract.EXTRA_SYNC_GENERATION),
@@ -100,6 +108,7 @@ class ImmichCloudMediaProvider : CloudMediaProvider() {
 
     override fun onQueryAlbums(extras: Bundle): Cursor {
         enforceSystemCaller()
+        val collection = queryCollection()
         return MatrixCursor(ALBUM_PROJECTION).apply {
             val albums = runCatching { if (repository.isConfigured) repository.albums() else emptyList() }
                 .onFailure(::logProviderFailure)
@@ -108,7 +117,7 @@ class ImmichCloudMediaProvider : CloudMediaProvider() {
                 val coverId = album.coverAssetId ?: return@forEach
                 addRow(arrayOf<Any?>(album.id, album.name, album.assetCount, coverId, album.updatedAtMillis))
             }
-            this.extras = collectionExtras()
+            this.extras = collectionExtras(collection.id)
         }
     }
 
@@ -128,11 +137,12 @@ class ImmichCloudMediaProvider : CloudMediaProvider() {
         cancellationSignal: CancellationSignal?,
     ): Cursor = MatrixCursor(MEDIA_CATEGORY_PROJECTION).apply {
         enforceSystemCaller()
+        val collection = queryCollection()
         cancellationSignal?.throwIfCanceled()
         if (parentCategoryId == null && repository.isConfigured) {
             addRow(arrayOf(PEOPLE_CATEGORY_ID, "People", PEOPLE_AND_PETS_CATEGORY_TYPE, null, null, null, null))
         }
-        this.extras = collectionExtras()
+        this.extras = collectionExtras(collection.id)
     }
 
     @RequiresApi(36)
@@ -142,6 +152,7 @@ class ImmichCloudMediaProvider : CloudMediaProvider() {
         cancellationSignal: CancellationSignal?,
     ): Cursor = MatrixCursor(MEDIA_SET_PROJECTION).apply {
         enforceSystemCaller()
+        val collection = queryCollection()
         cancellationSignal?.throwIfCanceled()
         if (mediaCategoryId == PEOPLE_CATEGORY_ID && repository.isConfigured) {
             runCatching { repository.people() }
@@ -158,7 +169,7 @@ class ImmichCloudMediaProvider : CloudMediaProvider() {
                     )
                 }
         }
-        this.extras = collectionExtras()
+        this.extras = collectionExtras(collection.id)
     }
 
     @RequiresApi(36)
@@ -171,10 +182,11 @@ class ImmichCloudMediaProvider : CloudMediaProvider() {
         cancellationSignal?.throwIfCanceled()
         val pageSize = extras.pageSize(SEARCH_PAGE_SIZE)
         val pageToken = extras.getString(CloudMediaProviderContract.EXTRA_PAGE_TOKEN)
+        val collection = queryCollection()
         val personId = mediaSetId.removePrefix(ImmichRepository.PERSON_MEDIA_PREFIX)
         val page = safelyQuery { repository.queryPersonAssets(personId, pageSize, pageToken) }
-        return mediaCursor(page).apply {
-            this.extras = pagedCollectionExtras(page.nextPageToken)
+        return mediaCursor(page, collection.generation).apply {
+            this.extras = pagedCollectionExtras(collection.id, page.nextPageToken)
         }
     }
 
@@ -185,6 +197,7 @@ class ImmichCloudMediaProvider : CloudMediaProvider() {
         cancellationSignal: CancellationSignal?,
     ): Cursor = MatrixCursor(SEARCH_SUGGESTION_PROJECTION).apply {
         enforceSystemCaller()
+        val collection = queryCollection()
         cancellationSignal?.throwIfCanceled()
         runCatching {
             if (repository.isConfigured) repository.searchPeople(prefixText).take(MAX_PEOPLE_SUGGESTIONS) else emptyList()
@@ -192,7 +205,7 @@ class ImmichCloudMediaProvider : CloudMediaProvider() {
             val id = personMediaId(person.id)
             addRow(arrayOf(id, person.name, FACE_SUGGESTION_TYPE, id))
         }
-        this.extras = collectionExtras()
+        this.extras = collectionExtras(collection.id)
     }
 
     @RequiresApi(36)
@@ -206,6 +219,7 @@ class ImmichCloudMediaProvider : CloudMediaProvider() {
         cancellationSignal?.throwIfCanceled()
         val pageSize = extras.pageSize(SEARCH_PAGE_SIZE)
         val pageToken = extras.getString(CloudMediaProviderContract.EXTRA_PAGE_TOKEN)
+        val collection = queryCollection()
         val page = if (suggestedMediaSetId.startsWith(ImmichRepository.PERSON_MEDIA_PREFIX)) {
             safelyQuery {
                 repository.queryPersonAssets(
@@ -217,7 +231,9 @@ class ImmichCloudMediaProvider : CloudMediaProvider() {
         } else {
             safelyQuery { repository.search(fallbackSearchText.orEmpty(), pageSize, pageToken) }
         }
-        return mediaCursor(page).apply { this.extras = pagedCollectionExtras(page.nextPageToken) }
+        return mediaCursor(page, collection.generation).apply {
+            this.extras = pagedCollectionExtras(collection.id, page.nextPageToken)
+        }
     }
 
     @RequiresApi(36)
@@ -228,6 +244,7 @@ class ImmichCloudMediaProvider : CloudMediaProvider() {
     ): Cursor {
         enforceSystemCaller()
         cancellationSignal?.throwIfCanceled()
+        val collection = queryCollection()
         val page = safelyQuery {
             repository.search(
                 searchText,
@@ -235,7 +252,9 @@ class ImmichCloudMediaProvider : CloudMediaProvider() {
                 extras.getString(CloudMediaProviderContract.EXTRA_PAGE_TOKEN),
             )
         }
-        return mediaCursor(page).apply { this.extras = pagedCollectionExtras(page.nextPageToken) }
+        return mediaCursor(page, collection.generation).apply {
+            this.extras = pagedCollectionExtras(collection.id, page.nextPageToken)
+        }
     }
 
     @Throws(FileNotFoundException::class)
@@ -275,49 +294,55 @@ class ImmichCloudMediaProvider : CloudMediaProvider() {
         }
     }
 
-    private fun mediaCursor(page: Page<ImmichAsset>): MatrixCursor = MatrixCursor(MEDIA_PROJECTION).apply {
-        page.items.forEach { asset ->
-            val localUri = runCatching { repository.localUri(asset) }.getOrNull()
-            addRow(
-                arrayOf<Any?>(
-                    asset.id,
-                    asset.mimeType,
-                    asset.dateTakenMillis,
-                    repository.generation(),
-                    asset.sizeBytes,
-                    asset.durationMillis.takeIf { it > 0L },
-                    if (asset.isFavorite) 1 else 0,
-                    asset.width.takeIf { it > 0 },
-                    asset.height.takeIf { it > 0 },
-                    asset.orientationDegrees.takeIf { it != 0 },
-                    standardMimeExtension(asset.mimeType),
-                    localUri?.toString(),
-                ),
-            )
+    private fun mediaCursor(page: Page<ImmichAsset>, generation: Long): MatrixCursor =
+        MatrixCursor(MEDIA_PROJECTION).apply {
+            page.items.forEach { asset ->
+                val localUri = runCatching { repository.localUri(asset) }.getOrNull()
+                addRow(
+                    arrayOf<Any?>(
+                        asset.id,
+                        asset.mimeType,
+                        asset.dateTakenMillis,
+                        generation,
+                        asset.sizeBytes,
+                        asset.durationMillis.takeIf { it > 0L },
+                        if (asset.isFavorite) 1 else 0,
+                        asset.width.takeIf { it > 0 },
+                        asset.height.takeIf { it > 0 },
+                        asset.orientationDegrees.takeIf { it != 0 },
+                        standardMimeExtension(asset.mimeType),
+                        localUri?.toString(),
+                    ),
+                )
+            }
         }
-    }
 
     private fun safelyQuery(block: () -> Page<ImmichAsset>): Page<ImmichAsset> {
         if (!repository.isConfigured) return Page(emptyList(), null)
         return runCatching(block).onFailure(::logProviderFailure).getOrDefault(Page(emptyList(), null))
     }
 
-    private fun collectionExtras(nextPageToken: String? = null): Bundle = Bundle().apply {
-        putString(CloudMediaProviderContract.EXTRA_MEDIA_COLLECTION_ID, repository.collectionId())
+    private fun collectionExtras(collectionId: String, nextPageToken: String? = null): Bundle = Bundle().apply {
+        putString(CloudMediaProviderContract.EXTRA_MEDIA_COLLECTION_ID, collectionId)
         if (nextPageToken != null) {
             putString(CloudMediaProviderContract.EXTRA_PAGE_TOKEN, nextPageToken)
         }
     }
 
-    private fun pagedCollectionExtras(nextPageToken: String?): Bundle = collectionExtras(nextPageToken).apply {
-        putStringArrayList(
-            ContentResolver.EXTRA_HONORED_ARGS,
-            arrayListOf(
-                CloudMediaProviderContract.EXTRA_PAGE_SIZE,
-                CloudMediaProviderContract.EXTRA_PAGE_TOKEN,
-            ),
-        )
-    }
+    private fun pagedCollectionExtras(collectionId: String, nextPageToken: String?): Bundle =
+        collectionExtras(collectionId, nextPageToken).apply {
+            putStringArrayList(
+                ContentResolver.EXTRA_HONORED_ARGS,
+                arrayListOf(
+                    CloudMediaProviderContract.EXTRA_PAGE_SIZE,
+                    CloudMediaProviderContract.EXTRA_PAGE_TOKEN,
+                ),
+            )
+        }
+
+    private fun currentCollection() = CollectionVersion(repository.collectionId(), repository.generation())
+
+    private fun queryCollection() = advertisedCollection ?: currentCollection()
 
     private fun scheduleSyncCheck() {
         val repo = repository
@@ -331,7 +356,10 @@ class ImmichCloudMediaProvider : CloudMediaProvider() {
     }
 
     private fun Bundle.pageSize(default: Int): Int =
-        getInt(CloudMediaProviderContract.EXTRA_PAGE_SIZE, default).takeIf { it > 0 }?.coerceAtMost(1_000) ?: default
+        getInt(CloudMediaProviderContract.EXTRA_PAGE_SIZE, default)
+            .takeIf { it > 0 }
+            ?.coerceAtMost(MAX_PAGE_SIZE)
+            ?: default
 
     private fun personMediaId(personId: String) = ImmichRepository.PERSON_MEDIA_PREFIX + personId
 
@@ -351,12 +379,19 @@ class ImmichCloudMediaProvider : CloudMediaProvider() {
     }
 
     private fun logProviderFailure(error: Throwable) {
-        Log.w(TAG, "Provider request failed: ${error.javaClass.simpleName}")
+        if (error is RemoteQueryDeferredException) {
+            Log.d(TAG, error.message.orEmpty())
+        } else {
+            Log.w(TAG, "Provider request failed: ${error.javaClass.simpleName}: ${error.message.orEmpty()}")
+        }
     }
+
+    private data class CollectionVersion(val id: String, val generation: Long)
 
     private companion object {
         const val TAG = "ImmichCloudProvider"
-        const val DEFAULT_PAGE_SIZE = 500
+        const val DEFAULT_PAGE_SIZE = 100
+        const val MAX_PAGE_SIZE = 100
         const val SEARCH_PAGE_SIZE = 100
         const val MAX_PEOPLE_SUGGESTIONS = 20
         const val PEOPLE_CATEGORY_ID = "immich:people"

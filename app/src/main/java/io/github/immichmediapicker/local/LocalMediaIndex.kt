@@ -12,11 +12,20 @@ import android.provider.MediaStore
 import androidx.core.content.ContextCompat
 import io.github.immichmediapicker.data.ImmichAsset
 import java.util.Locale
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 
 class LocalMediaIndex(context: Context) {
     private val appContext = context.applicationContext
     private val lock = Any()
+    private val warmScheduled = AtomicBoolean(false)
+    private val warmExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "immich-local-media-index").apply {
+            isDaemon = true
+            priority = Thread.MIN_PRIORITY
+        }
+    }
 
     @Volatile
     private var snapshot: Snapshot? = null
@@ -53,13 +62,23 @@ class LocalMediaIndex(context: Context) {
     }
 
     fun warm() {
-        if (hasAnyMediaPermission()) currentSnapshot()
+        if (!hasAnyMediaPermission() || !warmScheduled.compareAndSet(false, true)) return
+        warmExecutor.execute {
+            try {
+                currentSnapshot()
+            } finally {
+                warmScheduled.set(false)
+            }
+        }
     }
 
     fun find(asset: ImmichAsset): Uri? {
         if (!hasPermissionFor(asset)) return null
         val fileName = asset.originalFileName?.trim()?.takeIf(String::isNotEmpty) ?: return null
-        val index = currentSnapshot()
+        val index = readySnapshot() ?: run {
+            warm()
+            return null
+        }
         if (asset.sizeBytes > 1L) {
             val exactMatches = index.exact[ExactKey(fileName.normalized(), asset.sizeBytes)].orEmpty()
             if (exactMatches.size == 1) return exactMatches.single().uri
@@ -86,6 +105,12 @@ class LocalMediaIndex(context: Context) {
             snapshot?.takeIf { now - it.createdAtMillis < CACHE_TTL_MS }?.let { return it }
             return buildSnapshot(now).also { snapshot = it }
         }
+    }
+
+    private fun readySnapshot(): Snapshot? {
+        val current = snapshot ?: return null
+        if (System.currentTimeMillis() - current.createdAtMillis >= CACHE_TTL_MS) warm()
+        return current
     }
 
     private fun buildSnapshot(createdAtMillis: Long): Snapshot {
