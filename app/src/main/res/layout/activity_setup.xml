@@ -368,6 +368,15 @@
                     android:text="@string/features_summary"
                     android:textAppearance="?attr/textAppearanceBodyMedium" />
 
+                <TextView
+                    android:id="@+id/syncStatus"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp"
+                    android:accessibilityLiveRegion="polite"
+                    android:text="@string/sync_status_loading"
+                    android:textAppearance="?attr/textAppearanceBodyMedium" />
+
                 <com.google.android.material.button.MaterialButton
                     android:id="@+id/refreshButton"
                     style="@style/Widget.Material3.Button.TextButton"

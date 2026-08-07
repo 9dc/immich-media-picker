@@ -11,6 +11,7 @@ import android.content.pm.PackageManager
 import android.os.Bundle
 import android.os.IBinder
 import android.provider.MediaStore
+import android.text.format.DateUtils
 import android.text.format.Formatter
 import android.view.View
 import android.widget.Toast
@@ -153,6 +154,7 @@ class SetupActivity : AppCompatActivity() {
         updateActivationUi()
         updateShizukuUi()
         updateCacheUi()
+        updateSyncUi()
     }
 
     override fun onDestroy() {
@@ -197,6 +199,7 @@ class SetupActivity : AppCompatActivity() {
                 binding.apiKey.text?.clear()
                 updateConnectionUi(config)
                 updateCacheUi()
+                updateSyncUi()
                 notifyProviderChanged()
             }.onFailure { error ->
                 binding.connectionStatus.text = getString(
@@ -435,6 +438,33 @@ class SetupActivity : AppCompatActivity() {
         }
     }
 
+    private fun updateSyncUi() {
+        binding.syncStatus.setText(R.string.sync_status_loading)
+        lifecycleScope.launch {
+            val status = withContext(Dispatchers.IO) {
+                repository.connection()?.let { repository.syncStatus() }
+            }
+            if (status == null) {
+                binding.syncStatus.setText(R.string.sync_status_not_connected)
+                return@launch
+            }
+            val mode = getString(
+                if (status.usesSyncStream) R.string.sync_status_stream else R.string.sync_status_periodic,
+            )
+            val lastCheck = status.lastPollMillis?.let {
+                getString(
+                    R.string.sync_status_last_check,
+                    DateUtils.getRelativeTimeSpanString(
+                        it,
+                        System.currentTimeMillis(),
+                        DateUtils.MINUTE_IN_MILLIS,
+                    ),
+                )
+            } ?: getString(R.string.sync_status_never_checked)
+            binding.syncStatus.text = "$mode\n$lastCheck"
+        }
+    }
+
     private fun copyCommands() {
         val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         clipboard.setPrimaryClip(ClipData.newPlainText("Immich Photo Picker ADB setup", binding.adbCommands.text))
@@ -451,6 +481,7 @@ class SetupActivity : AppCompatActivity() {
     private fun forceRefresh() {
         repository.forceFullRefresh()
         notifyProviderChanged()
+        updateSyncUi()
         Toast.makeText(this, R.string.refresh_requested, Toast.LENGTH_SHORT).show()
     }
 

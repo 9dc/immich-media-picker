@@ -25,6 +25,14 @@ class SyncStateStore(context: Context) {
         get() = preferences.getLong(KEY_LAST_FALLBACK_REFRESH, 0L)
         set(value) { preferences.edit { putLong(KEY_LAST_FALLBACK_REFRESH, value) } }
 
+    var lastCollectionResetMillis: Long
+        get() = preferences.getLong(KEY_LAST_COLLECTION_RESET, 0L)
+        set(value) { preferences.edit { putLong(KEY_LAST_COLLECTION_RESET, value) } }
+
+    var syncStreamRetryAtMillis: Long
+        get() = preferences.getLong(KEY_SYNC_STREAM_RETRY_AT, 0L)
+        set(value) { preferences.edit { putLong(KEY_SYNC_STREAM_RETRY_AT, value) } }
+
     @Synchronized
     fun reset() {
         preferences.edit {
@@ -53,6 +61,17 @@ class SyncStateStore(context: Context) {
     fun deletedSince(previousGeneration: Long): List<String> =
         readDeletions().filterValues { it > previousGeneration }.keys.toList()
 
+    /**
+     * Advances the generation without touching the collection id, which asks MediaProvider for an
+     * incremental sync. Rows are refreshed in place instead of being dropped and rebuilt.
+     */
+    @Synchronized
+    fun bumpGeneration(): Long {
+        val next = generation + 1L
+        preferences.edit { putLong(KEY_GENERATION, next) }
+        return next
+    }
+
     @Synchronized
     fun bumpCollectionEpoch(): Long {
         val next = collectionEpoch + 1L
@@ -79,6 +98,8 @@ class SyncStateStore(context: Context) {
         const val KEY_LAST_POLL = "last_poll"
         const val KEY_SYNC_UNAVAILABLE = "sync_unavailable"
         const val KEY_LAST_FALLBACK_REFRESH = "last_fallback_refresh"
+        const val KEY_LAST_COLLECTION_RESET = "last_collection_reset"
+        const val KEY_SYNC_STREAM_RETRY_AT = "sync_stream_retry_at"
         const val KEY_DELETIONS = "deletions"
         const val DELETION_GENERATIONS_TO_KEEP = 8L
     }

@@ -94,7 +94,7 @@ class ImmichApi(context: Context) {
                 .url(ImmichUrl.endpoint(config.serverUrl, "search", "smart"))
                 .post(body.toString().jsonBody()),
             config,
-            timeoutSeconds = 3,
+            timeoutSeconds = SMART_SEARCH_TIMEOUT_SECONDS,
         )
         return ImmichJson.parseAssetPage(json, page, size)
     }
@@ -125,7 +125,11 @@ class ImmichApi(context: Context) {
         val url = ImmichUrl.endpoint(config.serverUrl, "search", "person").newBuilder()
             .addQueryParameter("name", name)
             .build()
-        val json = executeJson(Request.Builder().url(url).get(), config, timeoutSeconds = 3)
+        val json = executeJson(
+            Request.Builder().url(url).get(),
+            config,
+            timeoutSeconds = SUGGESTION_TIMEOUT_SECONDS,
+        )
         return ImmichJson.parsePeople(json)
     }
 
@@ -307,6 +311,14 @@ class ImmichApi(context: Context) {
         const val HTTP_CACHE_BYTES = 128L * 1024L * 1024L
         const val METADATA_QUERY_TIMEOUT_SECONDS = 4L
         const val ASSET_QUERY_TIMEOUT_SECONDS = METADATA_QUERY_TIMEOUT_SECONDS
+
+        // Smart search runs CLIP on the server and is routinely slow, especially the first query
+        // after the model is loaded. A tight timeout here just turns a working search into an
+        // empty result, which the picker cannot tell apart from "no matches".
+        const val SMART_SEARCH_TIMEOUT_SECONDS = 20L
+
+        // Suggestions fire per keystroke, so they must stay short.
+        const val SUGGESTION_TIMEOUT_SECONDS = 3L
 
         // Thumbnails are requested a screenful at a time and each request occupies a binder
         // thread, so they must give up long before the 60s default call timeout.

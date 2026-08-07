@@ -46,6 +46,20 @@ class ImmichRepository private constructor(context: Context) {
         shouldBackOff = ::isReachabilityFailure,
     )
 
+    /**
+     * Search and suggestions get their own gates. Sharing one with the timeline meant a single slow
+     * search armed a backoff that blanked the grid, the albums and the categories along with it.
+     */
+    private val searchQueries = RemoteQueryGate(
+        retryDelayMillis = SEARCH_RETRY_DELAY_MS,
+        shouldBackOff = ::isReachabilityFailure,
+    )
+
+    private val suggestionQueries = RemoteQueryGate(
+        retryDelayMillis = SEARCH_RETRY_DELAY_MS,
+        shouldBackOff = ::isReachabilityFailure,
+    )
+
     @Volatile
     private var albumCache: Timed<List<ImmichAlbum>>? = null
 
@@ -64,6 +78,8 @@ class ImmichRepository private constructor(context: Context) {
         syncState.reset()
         remoteQueries.reset()
         previewQueries.reset()
+        searchQueries.reset()
+        suggestionQueries.reset()
         clearRuntimeCaches(clearFiles = true)
         return credentials.load() ?: error("The encrypted Immich connection could not be read back")
     }
@@ -73,6 +89,8 @@ class ImmichRepository private constructor(context: Context) {
         syncState.reset()
         remoteQueries.reset()
         previewQueries.reset()
+        searchQueries.reset()
+        suggestionQueries.reset()
         clearRuntimeCaches(clearFiles = true)
     }
 
@@ -96,14 +114,8 @@ class ImmichRepository private constructor(context: Context) {
             val now = System.currentTimeMillis()
             if (!force && now - syncState.lastPollMillis < SYNC_POLL_INTERVAL_MS) return false
             syncState.lastPollMillis = now
-            if (syncState.syncStreamUnavailable) {
-                if (force || now - syncState.lastFallbackRefreshMillis >= FALLBACK_REFRESH_INTERVAL_MS) {
-                    syncState.lastFallbackRefreshMillis = now
-                    syncState.bumpCollectionEpoch()
-                    clearRuntimeCaches(clearFiles = false)
-                    return true
-                }
-                return false
+            if (syncState.syncStreamUnavailable && !syncStreamRecovered(config, now)) {
+                return refreshWithoutSyncStream(now, force)
             }
             return try {
                 val delta = api.sync(config)
@@ -144,12 +156,17 @@ class ImmichRepository private constructor(context: Context) {
     fun forceFullRefresh() {
         remoteQueries.reset()
         previewQueries.reset()
-        syncState.bumpCollectionEpoch()
-        syncState.lastFallbackRefreshMillis = System.currentTimeMillis()
-        clearRuntimeCaches(clearFiles = false)
+        searchQueries.reset()
+        suggestionQueries.reset()
+        resetCollection(System.currentTimeMillis())
     }
 
     fun cacheStats(): CacheStats = diskCache.stats()
+
+    fun syncStatus(): SyncStatus = SyncStatus(
+        usesSyncStream = !syncState.syncStreamUnavailable,
+        lastPollMillis = syncState.lastPollMillis.takeIf { it > 0L },
+    )
 
     fun deletedSince(generation: Long): List<String> = syncState.deletedSince(generation)
 
@@ -173,7 +190,7 @@ class ImmichRepository private constructor(context: Context) {
 
     fun search(query: String, pageSize: Int, pageToken: String?): Page<ImmichAsset> {
         if (query.isBlank()) return Page(emptyList(), null)
-        val page = remoteQueries.query { api.smartSearch(requireConfig(), query.trim(), pageToken, pageSize) }
+        val page = searchQueries.query { api.smartSearch(requireConfig(), query.trim(), pageToken, pageSize) }
         remember(page.items)
         return page
     }
@@ -193,7 +210,7 @@ class ImmichRepository private constructor(context: Context) {
     fun searchPeople(prefix: String): List<ImmichPerson> {
         if (prefix.isBlank()) return people()
         return try {
-            remoteQueries.query { api.searchPeople(requireConfig(), prefix.trim()) }
+            suggestionQueries.query { api.searchPeople(requireConfig(), prefix.trim()) }
         } catch (error: ImmichApiException) {
             if (error.statusCode == 404) {
                 people().filter { it.name.contains(prefix, ignoreCase = true) }
@@ -325,9 +342,57 @@ class ImmichRepository private constructor(context: Context) {
         ?.takeIf { System.currentTimeMillis() - it.createdAtMillis < METADATA_CACHE_TTL_MS }
         ?.value
 
+    /**
+     * Without the sync stream there is no delta and no deletion feed, so the library can only be
+     * re-read periodically. Changing the collection id is the only way to drop assets deleted on the
+     * server, but it makes MediaProvider throw its cache away and rebuild from scratch, which
+     * empties the Immich tab while it runs. Do that rarely, and refresh in place in between.
+     */
+    /**
+     * A single transient 404 or 403 — a server mid-upgrade, a proxy hiccup — used to strand the app
+     * in periodic-refresh mode until the connection was set up again. Probe the stream now and then
+     * so a recovered server is picked up on its own.
+     *
+     * The probe deliberately discards the delta it fetches: nothing is acknowledged, so Immich
+     * replays the same events on the next call through the normal path.
+     */
+    private fun syncStreamRecovered(config: ImmichConfig, now: Long): Boolean {
+        if (now < syncState.syncStreamRetryAtMillis) return false
+        return try {
+            api.sync(config)
+            syncState.syncStreamUnavailable = false
+            syncState.syncStreamRetryAtMillis = 0L
+            Log.i(TAG, "Immich sync stream is reachable again, resuming delta sync")
+            true
+        } catch (error: Exception) {
+            // Staying in fallback must not bump the collection epoch: a key that permanently lacks
+            // the sync permission would otherwise trigger a full rebuild on every retry.
+            syncState.syncStreamRetryAtMillis = now + SYNC_STREAM_RETRY_INTERVAL_MS
+            false
+        }
+    }
+
+    private fun refreshWithoutSyncStream(now: Long, force: Boolean): Boolean {
+        if (force || now - syncState.lastCollectionResetMillis >= FALLBACK_RESET_INTERVAL_MS) {
+            resetCollection(now)
+            return true
+        }
+        if (now - syncState.lastFallbackRefreshMillis < FALLBACK_REFRESH_INTERVAL_MS) return false
+        syncState.lastFallbackRefreshMillis = now
+        syncState.bumpGeneration()
+        clearRuntimeCaches(clearFiles = false)
+        return true
+    }
+
     private fun enableFallback(now: Long) {
         syncState.syncStreamUnavailable = true
+        syncState.syncStreamRetryAtMillis = now + SYNC_STREAM_RETRY_INTERVAL_MS
+        resetCollection(now)
+    }
+
+    private fun resetCollection(now: Long) {
         syncState.lastFallbackRefreshMillis = now
+        syncState.lastCollectionResetMillis = now
         syncState.bumpCollectionEpoch()
         clearRuntimeCaches(clearFiles = false)
     }
@@ -346,6 +411,8 @@ class ImmichRepository private constructor(context: Context) {
         private const val TAG = "ImmichRepository"
         private const val SYNC_POLL_INTERVAL_MS = 30_000L
         private const val FALLBACK_REFRESH_INTERVAL_MS = 15L * 60L * 1_000L
+        private const val FALLBACK_RESET_INTERVAL_MS = 24L * 60L * 60L * 1_000L
+        private const val SYNC_STREAM_RETRY_INTERVAL_MS = 60L * 60L * 1_000L
         private const val METADATA_CACHE_TTL_MS = 5L * 60L * 1_000L
         private const val REMOTE_QUERY_RETRY_DELAY_MS = 30_000L
 
@@ -358,6 +425,9 @@ class ImmichRepository private constructor(context: Context) {
 
         // Short enough that a server coming back online recovers within one picker session.
         private const val PREVIEW_RETRY_DELAY_MS = 5_000L
+
+        // Short: a search that just needed longer than usual must not stay blank for half a minute.
+        private const val SEARCH_RETRY_DELAY_MS = 5_000L
 
         @Volatile
         private var instance: ImmichRepository? = null

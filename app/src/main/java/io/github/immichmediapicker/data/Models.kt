@@ -49,6 +49,15 @@ data class Page<T>(
     val nextPageToken: String?,
 )
 
+/**
+ * [usesSyncStream] false means the API key cannot read Immich's sync stream, so the library is
+ * re-read periodically and server-side deletions arrive late.
+ */
+data class SyncStatus(
+    val usesSyncStream: Boolean,
+    val lastPollMillis: Long?,
+)
+
 data class SyncDelta(
     val eventCount: Int,
     val deletedAssetIds: Set<String>,

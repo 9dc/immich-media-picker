@@ -34,7 +34,20 @@ class ImmichCloudMediaProvider : CloudMediaProvider() {
     private val repository: ImmichRepository
         get() = ImmichRepository.get(requireNotNull(context))
 
-    override fun onCreate(): Boolean = context != null
+    override fun onCreate(): Boolean {
+        val context = context ?: return false
+        // The picker's first onQueryMedia lands within milliseconds of process start, and the
+        // process is routinely killed between sessions. Without a head start the local-media
+        // snapshot is never ready in time, so every row goes out without a MEDIA_STORE_URI and
+        // MediaProvider caches it that way.
+        SYNC_EXECUTOR.execute {
+            runCatching {
+                val repository = ImmichRepository.get(context)
+                if (repository.isConfigured) repository.warmLocalMediaIndex()
+            }
+        }
+        return true
+    }
 
     override fun onGetMediaCollectionInfo(extras: Bundle): Bundle {
         enforceSystemCaller()
@@ -181,7 +194,7 @@ class ImmichCloudMediaProvider : CloudMediaProvider() {
     ): Cursor {
         enforceSystemCaller()
         cancellationSignal?.throwIfCanceled()
-        val pageSize = extras.pageSize(SEARCH_PAGE_SIZE)
+        val pageSize = extras.pageSize(SEARCH_PAGE_SIZE, MAX_SEARCH_PAGE_SIZE)
         val pageToken = extras.getString(CloudMediaProviderContract.EXTRA_PAGE_TOKEN)
         val collection = queryCollection()
         val personId = mediaSetId.removePrefix(ImmichRepository.PERSON_MEDIA_PREFIX)
@@ -218,7 +231,7 @@ class ImmichCloudMediaProvider : CloudMediaProvider() {
     ): Cursor {
         enforceSystemCaller()
         cancellationSignal?.throwIfCanceled()
-        val pageSize = extras.pageSize(SEARCH_PAGE_SIZE)
+        val pageSize = extras.pageSize(SEARCH_PAGE_SIZE, MAX_SEARCH_PAGE_SIZE)
         val pageToken = extras.getString(CloudMediaProviderContract.EXTRA_PAGE_TOKEN)
         val collection = queryCollection()
         val page = if (suggestedMediaSetId.startsWith(ImmichRepository.PERSON_MEDIA_PREFIX)) {
@@ -249,7 +262,7 @@ class ImmichCloudMediaProvider : CloudMediaProvider() {
         val page = safelyQuery {
             repository.search(
                 searchText,
-                extras.pageSize(SEARCH_PAGE_SIZE),
+                extras.pageSize(SEARCH_PAGE_SIZE, MAX_SEARCH_PAGE_SIZE),
                 extras.getString(CloudMediaProviderContract.EXTRA_PAGE_TOKEN),
             )
         }
@@ -366,10 +379,10 @@ class ImmichCloudMediaProvider : CloudMediaProvider() {
         }
     }
 
-    private fun Bundle.pageSize(default: Int): Int =
+    private fun Bundle.pageSize(default: Int, maximum: Int = MAX_PAGE_SIZE): Int =
         getInt(CloudMediaProviderContract.EXTRA_PAGE_SIZE, default)
             .takeIf { it > 0 }
-            ?.coerceAtMost(MAX_PAGE_SIZE)
+            ?.coerceAtMost(maximum)
             ?: default
 
     private fun personMediaId(personId: String) = ImmichRepository.PERSON_MEDIA_PREFIX + personId
@@ -401,9 +414,16 @@ class ImmichCloudMediaProvider : CloudMediaProvider() {
 
     private companion object {
         const val TAG = "ImmichCloudProvider"
-        const val DEFAULT_PAGE_SIZE = 100
-        const val MAX_PAGE_SIZE = 100
+        // Immich accepts up to 1000 per page. Capping at 100 turned a 20k library into 200 round
+        // trips instead of 40; cursors travel through a CursorWindow in shared memory, so wider
+        // pages cost far less than the extra requests did.
+        const val DEFAULT_PAGE_SIZE = 500
+        const val MAX_PAGE_SIZE = 500
+
+        // Search stays narrow: the first page should come back fast, and Immich's smart search
+        // gets slower the more results it has to rank.
         const val SEARCH_PAGE_SIZE = 100
+        const val MAX_SEARCH_PAGE_SIZE = 100
         const val MAX_PEOPLE_SUGGESTIONS = 20
         const val PEOPLE_CATEGORY_ID = "immich:people"
         const val PEOPLE_AND_PETS_CATEGORY_TYPE = "com.android.providers.media.MEDIA_CATEGORY_TYPE_PEOPLE_AND_PETS"

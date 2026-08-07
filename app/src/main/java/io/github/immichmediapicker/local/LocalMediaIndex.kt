@@ -80,6 +80,13 @@ class LocalMediaIndex(context: Context) {
             return null
         }
         if (!hasPermissionFor(asset)) return null
+        // Assets the Immich app uploaded from this phone carry the MediaStore row id they came
+        // from, which beats guessing from name and size. Ids are only unique per device, so a
+        // corroborating name or size keeps another phone's upload from matching by coincidence.
+        asset.deviceAssetId?.toLongOrNull()
+            ?.let { index.byMediaStoreId[it] }
+            ?.takeIf { it.corroborates(asset) }
+            ?.let { return it.uri }
         val fileName = asset.originalFileName?.trim()?.takeIf(String::isNotEmpty) ?: return null
         if (asset.sizeBytes > 1L) {
             val exactMatches = index.exact[ExactKey(fileName.normalized(), asset.sizeBytes)].orEmpty()
@@ -127,7 +134,14 @@ class LocalMediaIndex(context: Context) {
             createdAtMillis = createdAtMillis,
             exact = items.groupBy { ExactKey(it.name.normalized(), it.sizeBytes) },
             byName = items.groupBy { it.name.normalized() },
+            byMediaStoreId = items.associateBy { it.id },
         )
+    }
+
+    private fun LocalItem.corroborates(asset: ImmichAsset): Boolean {
+        val fileName = asset.originalFileName?.trim()?.takeIf(String::isNotEmpty)
+        if (fileName != null && name.normalized() == fileName.normalized()) return true
+        return asset.sizeBytes > 1L && sizeBytes == asset.sizeBytes
     }
 
     private fun selectByDate(candidates: List<LocalItem>, dateTakenMillis: Long): LocalItem? {
@@ -163,8 +177,10 @@ class LocalMediaIndex(context: Context) {
                     val name = cursor.getString(nameColumn) ?: continue
                     val size = cursor.getLong(sizeColumn)
                     if (size <= 0L) continue
+                    val id = cursor.getLong(idColumn)
                     destination += LocalItem(
-                        uri = ContentUris.withAppendedId(collection, cursor.getLong(idColumn)),
+                        id = id,
+                        uri = ContentUris.withAppendedId(collection, id),
                         name = name,
                         sizeBytes = size,
                         dateTakenMillis = cursor.getLong(dateColumn),
@@ -182,6 +198,7 @@ class LocalMediaIndex(context: Context) {
     private data class ExactKey(val name: String, val size: Long)
 
     private data class LocalItem(
+        val id: Long,
         val uri: Uri,
         val name: String,
         val sizeBytes: Long,
@@ -193,6 +210,7 @@ class LocalMediaIndex(context: Context) {
         val createdAtMillis: Long,
         val exact: Map<ExactKey, List<LocalItem>>,
         val byName: Map<String, List<LocalItem>>,
+        val byMediaStoreId: Map<Long, LocalItem>,
     )
 
     private companion object {
