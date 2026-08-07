@@ -115,7 +115,7 @@ class ImmichRepository private constructor(context: Context) {
             if (!force && now - syncState.lastPollMillis < SYNC_POLL_INTERVAL_MS) return false
             syncState.lastPollMillis = now
             if (syncState.syncStreamUnavailable && !syncStreamRecovered(config, now)) {
-                return refreshWithoutSyncStream(now, force)
+                return refreshWithoutSyncStream(config, now, force)
             }
             return try {
                 val delta = api.sync(config)
@@ -372,16 +372,55 @@ class ImmichRepository private constructor(context: Context) {
         }
     }
 
-    private fun refreshWithoutSyncStream(now: Long, force: Boolean): Boolean {
+    private fun refreshWithoutSyncStream(config: ImmichConfig, now: Long, force: Boolean): Boolean {
         if (force || now - syncState.lastCollectionResetMillis >= FALLBACK_RESET_INTERVAL_MS) {
             resetCollection(now)
             return true
         }
-        if (now - syncState.lastFallbackRefreshMillis < FALLBACK_REFRESH_INTERVAL_MS) return false
+        val since = syncState.deltaCheckpointMillis
+        if (since <= 0L) {
+            // Nothing to compare against yet; the first full read happens through onQueryMedia.
+            syncState.deltaCheckpointMillis = now
+            return false
+        }
+        val delta = try {
+            pollDelta(config, since)
+        } catch (error: Exception) {
+            // Leave the checkpoint alone so the next poll still covers this window.
+            Log.w(TAG, "Immich change poll failed: ${error.javaClass.simpleName}")
+            return false
+        }
+        // `now` was captured before the queries ran, so the next window overlaps slightly rather
+        // than skipping anything changed while they were in flight.
+        syncState.deltaCheckpointMillis = now
         syncState.lastFallbackRefreshMillis = now
-        syncState.bumpGeneration()
+        if (delta.eventCount == 0) return false
+        syncState.record(delta)
         clearRuntimeCaches(clearFiles = false)
         return true
+    }
+
+    /**
+     * Reconstructs what the sync stream would have reported, using the two filters that do work
+     * with API-key auth. A trashed-asset page count beyond [MAX_DELTA_PAGES] is reported as a bulk
+     * change so the caller falls back to rebuilding rather than paging through it here.
+     */
+    private fun pollDelta(config: ImmichConfig, since: Long): SyncDelta {
+        val changed = api.assetsChangedSince(config, since, DELTA_PAGE_SIZE)
+        val trashed = linkedSetOf<String>()
+        var pageToken: String? = null
+        var page = 0
+        while (page < MAX_DELTA_PAGES) {
+            val result = api.assetIdsTrashedSince(config, since, DELTA_PAGE_SIZE, pageToken)
+            trashed += result.items
+            pageToken = result.nextPageToken ?: break
+            page++
+        }
+        return SyncDelta(
+            eventCount = changed.items.size + trashed.size,
+            deletedAssetIds = trashed,
+            acknowledgements = emptyList(),
+        )
     }
 
     private fun enableFallback(now: Long) {
@@ -393,6 +432,7 @@ class ImmichRepository private constructor(context: Context) {
     private fun resetCollection(now: Long) {
         syncState.lastFallbackRefreshMillis = now
         syncState.lastCollectionResetMillis = now
+        syncState.deltaCheckpointMillis = now
         syncState.bumpCollectionEpoch()
         clearRuntimeCaches(clearFiles = false)
     }
@@ -410,9 +450,13 @@ class ImmichRepository private constructor(context: Context) {
         const val PERSON_MEDIA_PREFIX = "person:"
         private const val TAG = "ImmichRepository"
         private const val SYNC_POLL_INTERVAL_MS = 30_000L
-        private const val FALLBACK_REFRESH_INTERVAL_MS = 15L * 60L * 1_000L
         private const val FALLBACK_RESET_INTERVAL_MS = 24L * 60L * 60L * 1_000L
-        private const val SYNC_STREAM_RETRY_INTERVAL_MS = 60L * 60L * 1_000L
+        // Immich 3.x refuses its sync endpoints for API-key auth outright, so this probe usually
+        // never succeeds. Keep it rare: it only exists so a server that starts allowing it, or a
+        // genuinely transient failure, is picked up without reconnecting.
+        private const val SYNC_STREAM_RETRY_INTERVAL_MS = 24L * 60L * 60L * 1_000L
+        private const val DELTA_PAGE_SIZE = 500
+        private const val MAX_DELTA_PAGES = 5
         private const val METADATA_CACHE_TTL_MS = 5L * 60L * 1_000L
         private const val REMOTE_QUERY_RETRY_DELAY_MS = 30_000L
 

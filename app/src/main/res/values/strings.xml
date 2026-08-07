@@ -56,7 +56,7 @@
     <string name="sync_status_loading">Checking sync mode…</string>
     <string name="sync_status_not_connected">Sync mode: no server connected</string>
     <string name="sync_status_stream">Sync mode: live updates. Immich reports new and deleted assets as they change.</string>
-    <string name="sync_status_periodic">Sync mode: periodic refresh. This API key cannot read Immich\'s sync stream, so the library is re-read every 15 minutes and assets deleted on the server can take up to a day to disappear. Tap Refresh library to apply them now. Reconnecting with a key that has sync access restores live updates.</string>
+    <string name="sync_status_periodic">Sync mode: change polling. Immich does not allow API keys to use its sync stream, so the picker asks for new, changed and trashed assets instead. This is not a key permission you can grant — every API key is refused. Assets deleted outright, without going through the trash, are only noticed during the daily rebuild; tap Refresh library to apply them now.</string>
     <string name="sync_status_last_check">Last check: %1$s</string>
     <string name="sync_status_never_checked">Last check: not yet</string>
     <string name="refresh">Refresh library</string>

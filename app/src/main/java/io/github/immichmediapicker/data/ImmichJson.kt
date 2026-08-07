@@ -52,6 +52,32 @@ object ImmichJson {
         return Page(items, next)
     }
 
+    /**
+     * Ids only, without the filtering [parseAsset] applies. Trash queries exist precisely to report
+     * assets that are trashed, which [parseAsset] drops on purpose.
+     */
+    fun parseAssetIdPage(json: String, requestedPage: Int, requestedSize: Int): Page<String> {
+        val root = JSONObject(json)
+        val assets = root.optJSONObject("assets") ?: root
+        val array = assets.optJSONArray("items") ?: JSONArray()
+        val items = buildList {
+            for (index in 0 until array.length()) {
+                array.optJSONObject(index)?.optString("id")?.takeIf(String::isNotBlank)?.let(::add)
+            }
+        }
+        val explicitNext = if (assets.has("nextPage") && !assets.isNull("nextPage")) {
+            assets.optString("nextPage").ifBlank { null }
+        } else {
+            null
+        }
+        val next = explicitNext ?: if (!assets.has("nextPage") && items.size >= requestedSize) {
+            (requestedPage + 1).toString()
+        } else {
+            null
+        }
+        return Page(items, next)
+    }
+
     fun parseAsset(json: String): ImmichAsset? = parseAsset(JSONObject(json))
 
     fun parseAlbums(json: String): List<ImmichAlbum> {

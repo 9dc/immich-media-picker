@@ -12,6 +12,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
+import java.time.Instant
+import java.time.format.DateTimeFormatter
 import java.util.concurrent.TimeUnit
 
 class ImmichApi(context: Context) {
@@ -75,6 +77,55 @@ class ImmichApi(context: Context) {
         )
         return ImmichJson.parseAssetPage(json, page, size)
     }
+
+    /**
+     * Assets created or modified since [sinceMillis]. Immich blocks its sync stream for API-key
+     * auth, so this filter is how a key-authenticated client detects changes at all.
+     */
+    fun assetsChangedSince(config: ImmichConfig, sinceMillis: Long, pageSize: Int): Page<ImmichAsset> {
+        val json = deltaQuery(config, pageSize, null) { it.put("updatedAfter", isoInstant(sinceMillis)) }
+        return ImmichJson.parseAssetPage(json, 1, pageSize)
+    }
+
+    /**
+     * Ids of assets moved to the trash since [sinceMillis]. Assets deleted outright, bypassing the
+     * trash, are not reported by any key-accessible endpoint and need a full collection rebuild.
+     */
+    fun assetIdsTrashedSince(
+        config: ImmichConfig,
+        sinceMillis: Long,
+        pageSize: Int,
+        pageToken: String?,
+    ): Page<String> {
+        val page = pageToken?.toIntOrNull()?.coerceAtLeast(1) ?: 1
+        val json = deltaQuery(config, pageSize, pageToken) {
+            it.put("trashedAfter", isoInstant(sinceMillis)).put("withDeleted", true)
+        }
+        return ImmichJson.parseAssetIdPage(json, page, pageSize)
+    }
+
+    private fun deltaQuery(
+        config: ImmichConfig,
+        pageSize: Int,
+        pageToken: String?,
+        filter: (JSONObject) -> JSONObject,
+    ): String {
+        val page = pageToken?.toIntOrNull()?.coerceAtLeast(1) ?: 1
+        val body = JSONObject()
+            .put("page", page)
+            .put("size", pageSize.coerceIn(1, 1_000))
+            .put("order", "desc")
+        return executeJson(
+            Request.Builder()
+                .url(ImmichUrl.endpoint(config.serverUrl, "search", "metadata"))
+                .post(filter(body).toString().jsonBody()),
+            config,
+            timeoutSeconds = DELTA_QUERY_TIMEOUT_SECONDS,
+        )
+    }
+
+    private fun isoInstant(millis: Long): String = DateTimeFormatter.ISO_INSTANT
+        .format(Instant.ofEpochMilli(millis))
 
     fun smartSearch(
         config: ImmichConfig,
@@ -319,6 +370,10 @@ class ImmichApi(context: Context) {
 
         // Suggestions fire per keystroke, so they must stay short.
         const val SUGGESTION_TIMEOUT_SECONDS = 3L
+
+        // Change polling runs on a background executor, not a binder thread, so it can wait longer
+        // than the queries the picker blocks on.
+        const val DELTA_QUERY_TIMEOUT_SECONDS = 8L
 
         // Thumbnails are requested a screenful at a time and each request occupies a binder
         // thread, so they must give up long before the 60s default call timeout.

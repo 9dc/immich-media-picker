@@ -33,6 +33,11 @@ class SyncStateStore(context: Context) {
         get() = preferences.getLong(KEY_SYNC_STREAM_RETRY_AT, 0L)
         set(value) { preferences.edit { putLong(KEY_SYNC_STREAM_RETRY_AT, value) } }
 
+    /** Window start for the next change poll. Only advanced once a poll actually succeeded. */
+    var deltaCheckpointMillis: Long
+        get() = preferences.getLong(KEY_DELTA_CHECKPOINT, 0L)
+        set(value) { preferences.edit { putLong(KEY_DELTA_CHECKPOINT, value) } }
+
     @Synchronized
     fun reset() {
         preferences.edit {
@@ -100,6 +105,7 @@ class SyncStateStore(context: Context) {
         const val KEY_LAST_FALLBACK_REFRESH = "last_fallback_refresh"
         const val KEY_LAST_COLLECTION_RESET = "last_collection_reset"
         const val KEY_SYNC_STREAM_RETRY_AT = "sync_stream_retry_at"
+        const val KEY_DELTA_CHECKPOINT = "delta_checkpoint"
         const val KEY_DELETIONS = "deletions"
         const val DELETION_GENERATIONS_TO_KEEP = 8L
     }
