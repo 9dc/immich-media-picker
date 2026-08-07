@@ -188,11 +188,20 @@ class ImmichRepository private constructor(context: Context) {
         return page
     }
 
-    fun search(query: String, pageSize: Int, pageToken: String?): Page<ImmichAsset> {
+    /**
+     * Smart search ranks by relevance, but the picker re-sorts whatever it receives by date taken,
+     * so that ranking never survives to the grid. A long tail of weak matches therefore does not
+     * appear at the bottom, it gets scattered through the results. Returning only the strongest
+     * matches is what keeps them out, and paging would defeat the cap, so there is no next page.
+     */
+    fun search(query: String): Page<ImmichAsset> {
         if (query.isBlank()) return Page(emptyList(), null)
-        val page = searchQueries.query { api.smartSearch(requireConfig(), query.trim(), pageToken, pageSize) }
-        remember(page.items)
-        return page
+        val page = searchQueries.query {
+            api.smartSearch(requireConfig(), query.trim(), null, SEARCH_RESULT_LIMIT)
+        }
+        val items = page.items.take(SEARCH_RESULT_LIMIT)
+        remember(items)
+        return Page(items, null)
     }
 
     fun albums(): List<ImmichAlbum> = cached(albumCache) ?: synchronized(cacheLock) {
@@ -455,6 +464,8 @@ class ImmichRepository private constructor(context: Context) {
         // never succeeds. Keep it rare: it only exists so a server that starts allowing it, or a
         // genuinely transient failure, is picked up without reconnecting.
         private const val SYNC_STREAM_RETRY_INTERVAL_MS = 24L * 60L * 60L * 1_000L
+        const val SEARCH_RESULT_LIMIT = 50
+
         private const val DELTA_PAGE_SIZE = 500
         private const val MAX_DELTA_PAGES = 5
         private const val METADATA_CACHE_TTL_MS = 5L * 60L * 1_000L

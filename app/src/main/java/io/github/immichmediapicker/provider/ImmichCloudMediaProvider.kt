@@ -234,16 +234,15 @@ class ImmichCloudMediaProvider : CloudMediaProvider() {
         val pageSize = extras.pageSize(SEARCH_PAGE_SIZE, MAX_SEARCH_PAGE_SIZE)
         val pageToken = extras.getString(CloudMediaProviderContract.EXTRA_PAGE_TOKEN)
         val collection = queryCollection()
-        val page = if (suggestedMediaSetId.startsWith(ImmichRepository.PERSON_MEDIA_PREFIX)) {
-            safelyQuery {
-                repository.queryPersonAssets(
-                    suggestedMediaSetId.removePrefix(ImmichRepository.PERSON_MEDIA_PREFIX),
-                    pageSize,
-                    pageToken,
-                )
-            }
-        } else {
-            safelyQuery { repository.search(fallbackSearchText.orEmpty(), pageSize, pageToken) }
+        if (!suggestedMediaSetId.startsWith(ImmichRepository.PERSON_MEDIA_PREFIX)) {
+            return searchCursor(collection, fallbackSearchText.orEmpty())
+        }
+        val page = safelyQuery {
+            repository.queryPersonAssets(
+                suggestedMediaSetId.removePrefix(ImmichRepository.PERSON_MEDIA_PREFIX),
+                pageSize,
+                pageToken,
+            )
         }
         return mediaCursor(page, collection.generation).apply {
             this.extras = pagedCollectionExtras(collection.id, page.nextPageToken)
@@ -258,16 +257,17 @@ class ImmichCloudMediaProvider : CloudMediaProvider() {
     ): Cursor {
         enforceSystemCaller()
         cancellationSignal?.throwIfCanceled()
-        val collection = queryCollection()
-        val page = safelyQuery {
-            repository.search(
-                searchText,
-                extras.pageSize(SEARCH_PAGE_SIZE, MAX_SEARCH_PAGE_SIZE),
-                extras.getString(CloudMediaProviderContract.EXTRA_PAGE_TOKEN),
-            )
-        }
+        return searchCursor(queryCollection(), searchText)
+    }
+
+    /**
+     * Smart search is capped at [ImmichRepository.SEARCH_RESULT_LIMIT] results and advertises no
+     * next page, so the page arguments are deliberately not among the honored args here.
+     */
+    private fun searchCursor(collection: CollectionVersion, searchText: String): Cursor {
+        val page = safelyQuery { repository.search(searchText) }
         return mediaCursor(page, collection.generation).apply {
-            this.extras = pagedCollectionExtras(collection.id, page.nextPageToken)
+            this.extras = collectionExtras(collection.id)
         }
     }
 
