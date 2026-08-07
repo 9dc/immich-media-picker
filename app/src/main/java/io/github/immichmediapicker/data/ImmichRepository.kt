@@ -14,6 +14,8 @@ import java.io.FileNotFoundException
 import java.io.IOException
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Semaphore
+import java.util.concurrent.TimeUnit
 
 class ImmichRepository private constructor(context: Context) {
     private val appContext = context.applicationContext
@@ -27,6 +29,20 @@ class ImmichRepository private constructor(context: Context) {
     private val cacheLock = Any()
     private val remoteQueries = RemoteQueryGate(
         retryDelayMillis = REMOTE_QUERY_RETRY_DELAY_MS,
+        shouldBackOff = ::isReachabilityFailure,
+    )
+
+    /**
+     * The picker asks for a screenful of thumbnails at once and every request arrives on one of the
+     * process' ~15 binder threads. Without a cap, an unreachable or slow server parks all of them
+     * and the next onGetMediaCollectionInfo/onQueryMedia has no thread left to run on — which stalls
+     * MediaProvider and, through it, the app that opened the picker.
+     */
+    private val previewSlots = Semaphore(MAX_CONCURRENT_PREVIEW_DOWNLOADS, true)
+    private val originalSlots = Semaphore(MAX_CONCURRENT_ORIGINAL_DOWNLOADS, true)
+
+    private val previewQueries = RemoteQueryGate(
+        retryDelayMillis = PREVIEW_RETRY_DELAY_MS,
         shouldBackOff = ::isReachabilityFailure,
     )
 
@@ -47,6 +63,7 @@ class ImmichRepository private constructor(context: Context) {
         credentials.save(normalizedUrl, apiKey.trim(), info)
         syncState.reset()
         remoteQueries.reset()
+        previewQueries.reset()
         clearRuntimeCaches(clearFiles = true)
         return credentials.load() ?: error("The encrypted Immich connection could not be read back")
     }
@@ -55,6 +72,7 @@ class ImmichRepository private constructor(context: Context) {
         credentials.clear()
         syncState.reset()
         remoteQueries.reset()
+        previewQueries.reset()
         clearRuntimeCaches(clearFiles = true)
     }
 
@@ -125,6 +143,7 @@ class ImmichRepository private constructor(context: Context) {
 
     fun forceFullRefresh() {
         remoteQueries.reset()
+        previewQueries.reset()
         syncState.bumpCollectionEpoch()
         syncState.lastFallbackRefreshMillis = System.currentTimeMillis()
         clearRuntimeCaches(clearFiles = false)
@@ -193,6 +212,10 @@ class ImmichRepository private constructor(context: Context) {
     @Throws(FileNotFoundException::class)
     fun openOriginal(assetId: String, cancellationSignal: CancellationSignal?): ParcelFileDescriptor {
         val config = requireConfig()
+        val key = "original:$assetId"
+        diskCache.peek(MediaDiskCache.Area.ORIGINAL, key)?.let {
+            return ParcelFileDescriptor.open(it, ParcelFileDescriptor.MODE_READ_ONLY)
+        }
         val asset = resolveAsset(assetId)
         if (asset != null) {
             localMedia.find(asset)?.let { localUri ->
@@ -201,11 +224,11 @@ class ImmichRepository private constructor(context: Context) {
                 }.getOrNull()?.let { return it }
             }
         }
-        val file = diskCache.getOrDownload(
-            MediaDiskCache.Area.ORIGINAL,
-            "original:$assetId",
-            cancellationSignal,
-        ) { target -> api.downloadOriginal(config, assetId, target, cancellationSignal) }
+        val file = withSlot(originalSlots, ORIGINAL_SLOT_WAIT_MS, "original") {
+            diskCache.getOrDownload(MediaDiskCache.Area.ORIGINAL, key, cancellationSignal) { target ->
+                api.downloadOriginal(config, assetId, target, cancellationSignal)
+            }
+        }
         return ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
     }
 
@@ -219,8 +242,8 @@ class ImmichRepository private constructor(context: Context) {
         if (mediaId.startsWith(PERSON_MEDIA_PREFIX)) {
             return openPersonThumbnail(mediaId.removePrefix(PERSON_MEDIA_PREFIX), cancellationSignal)
         }
-        val asset = resolveAsset(mediaId)
-        if (asset?.isVideo == true && !thumbnailOnly) {
+        // Grid thumbnails never need the asset record, so they must not pay for a metadata lookup.
+        if (!thumbnailOnly && resolveAsset(mediaId)?.isVideo == true) {
             return AssetFileDescriptor(
                 openOriginal(mediaId, cancellationSignal),
                 0,
@@ -228,26 +251,48 @@ class ImmichRepository private constructor(context: Context) {
             )
         }
         val size = if (requestedSize.x <= 512 && requestedSize.y <= 512) "thumbnail" else "preview"
-        val config = requireConfig()
-        val file = diskCache.getOrDownload(
-            MediaDiskCache.Area.PREVIEW,
-            "preview:$mediaId:$size",
-            cancellationSignal,
-        ) { target -> api.downloadPreview(config, mediaId, size, target, cancellationSignal) }
-        return file.asAssetFileDescriptor()
+        return downloadPreview("preview:$mediaId:$size", cancellationSignal) { config, target ->
+            api.downloadPreview(config, mediaId, size, target, cancellationSignal)
+        }
     }
 
     private fun openPersonThumbnail(
         personId: String,
         cancellationSignal: CancellationSignal?,
+    ): AssetFileDescriptor = downloadPreview("person:$personId", cancellationSignal) { config, target ->
+        api.downloadPersonThumbnail(config, personId, target, cancellationSignal)
+    }
+
+    private fun downloadPreview(
+        key: String,
+        cancellationSignal: CancellationSignal?,
+        download: (ImmichConfig, File) -> Unit,
     ): AssetFileDescriptor {
+        diskCache.peek(MediaDiskCache.Area.PREVIEW, key)?.let { return it.asAssetFileDescriptor() }
         val config = requireConfig()
-        val file = diskCache.getOrDownload(
-            MediaDiskCache.Area.PREVIEW,
-            "person:$personId",
-            cancellationSignal,
-        ) { target -> api.downloadPersonThumbnail(config, personId, target, cancellationSignal) }
+        val file = withSlot(previewSlots, PREVIEW_SLOT_WAIT_MS, "preview") {
+            previewQueries.query {
+                diskCache.getOrDownload(MediaDiskCache.Area.PREVIEW, key, cancellationSignal) { target ->
+                    download(config, target)
+                }
+            }
+        }
         return file.asAssetFileDescriptor()
+    }
+
+    /**
+     * Runs [block] only if a download slot frees up quickly. Giving up leaves a blank tile that the
+     * picker re-requests on the next scroll, which is far better than holding a binder thread.
+     */
+    private fun <T> withSlot(slots: Semaphore, waitMillis: Long, label: String, block: () -> T): T {
+        if (!slots.tryAcquire(waitMillis, TimeUnit.MILLISECONDS)) {
+            throw FileNotFoundException("Immich $label download skipped: too many downloads in flight")
+        }
+        return try {
+            block()
+        } finally {
+            slots.release()
+        }
     }
 
     private fun File.asAssetFileDescriptor() = AssetFileDescriptor(
@@ -258,7 +303,9 @@ class ImmichRepository private constructor(context: Context) {
 
     private fun resolveAsset(assetId: String): ImmichAsset? {
         assetsById[assetId]?.let { return it }
-        return runCatching { api.asset(requireConfig(), assetId) }.getOrNull()?.also { assetsById[it.id] = it }
+        return runCatching { remoteQueries.query { api.asset(requireConfig(), assetId) } }
+            .getOrNull()
+            ?.also { assetsById[it.id] = it }
     }
 
     private fun remember(assets: List<ImmichAsset>) {
@@ -301,6 +348,16 @@ class ImmichRepository private constructor(context: Context) {
         private const val FALLBACK_REFRESH_INTERVAL_MS = 15L * 60L * 1_000L
         private const val METADATA_CACHE_TTL_MS = 5L * 60L * 1_000L
         private const val REMOTE_QUERY_RETRY_DELAY_MS = 30_000L
+
+        private const val MAX_CONCURRENT_PREVIEW_DOWNLOADS = 4
+        private const val MAX_CONCURRENT_ORIGINAL_DOWNLOADS = 2
+        private const val PREVIEW_SLOT_WAIT_MS = 2_000L
+
+        // Opening an original is an explicit pick, so it may wait for its turn.
+        private const val ORIGINAL_SLOT_WAIT_MS = 60_000L
+
+        // Short enough that a server coming back online recovers within one picker session.
+        private const val PREVIEW_RETRY_DELAY_MS = 5_000L
 
         @Volatile
         private var instance: ImmichRepository? = null

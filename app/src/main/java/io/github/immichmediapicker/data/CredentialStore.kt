@@ -15,9 +15,17 @@ import javax.crypto.spec.GCMParameterSpec
 class CredentialStore(context: Context) {
     private val preferences = context.applicationContext.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
 
+    /**
+     * Every cloud-media-provider callback needs the connection, and an uncached [load] costs two
+     * binder round trips to keystore2 plus an AES-GCM init. Keep the decrypted result in memory.
+     */
+    @Volatile
+    private var cached: ImmichConfig? = null
+
     @Synchronized
     @SuppressLint("UseKtx") // The checked synchronous commit makes connect() transactional.
     fun save(serverUrl: String, apiKey: String, info: ConnectionInfo) {
+        cached = null
         val cipher = Cipher.getInstance(TRANSFORMATION)
         cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
         val encrypted = cipher.doFinal(apiKey.toByteArray(Charsets.UTF_8))
@@ -33,8 +41,11 @@ class CredentialStore(context: Context) {
         ) { "Unable to save the Immich connection" }
     }
 
+    fun load(): ImmichConfig? = cached ?: decrypt()?.also { cached = it }
+
     @Synchronized
-    fun load(): ImmichConfig? {
+    private fun decrypt(): ImmichConfig? {
+        cached?.let { return it }
         val serverUrl = preferences.getString(KEY_SERVER_URL, null) ?: return null
         val accountId = preferences.getString(KEY_ACCOUNT_ID, null) ?: return null
         val accountName = preferences.getString(KEY_ACCOUNT_NAME, null) ?: "Immich"
@@ -55,6 +66,7 @@ class CredentialStore(context: Context) {
 
     @Synchronized
     fun clear() {
+        cached = null
         preferences.edit { clear() }
     }
 

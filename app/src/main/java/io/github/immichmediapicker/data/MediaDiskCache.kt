@@ -5,10 +5,21 @@ import android.os.CancellationSignal
 import java.io.File
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 class MediaDiskCache(context: Context) {
     private val root = File(context.applicationContext.cacheDir, "immich_media")
     private val locks = ConcurrentHashMap<String, Any>()
+    private val bytesSincePrune = ConcurrentHashMap<Area, AtomicLong>()
+    private val pruning = ConcurrentHashMap<Area, AtomicBoolean>()
+
+    /**
+     * Returns an already cached file without touching the network. Callers use this before
+     * acquiring a download slot so that cache hits never queue behind a slow server.
+     */
+    fun peek(area: Area, key: String): File? =
+        File(File(root, area.directory), key.sha256()).takeIf { it.isUsable() }?.touchForLru()
 
     fun getOrDownload(
         area: Area,
@@ -34,7 +45,7 @@ class MediaDiskCache(context: Context) {
                         temporary.delete()
                     }
                     target.touchForLru()
-                    prune(directory, area.maximumBytes, target)
+                    pruneIfDue(area, directory, target)
                     return target
                 } catch (error: Throwable) {
                     temporary.delete()
@@ -48,6 +59,7 @@ class MediaDiskCache(context: Context) {
 
     fun clear() {
         root.deleteRecursively()
+        bytesSincePrune.values.forEach { it.set(0L) }
     }
 
     fun stats(): CacheStats = CacheStats(
@@ -63,6 +75,23 @@ class MediaDiskCache(context: Context) {
             ?.sumOf { file -> runCatching { file.length() }.getOrDefault(0L) }
             ?: 0L
         return CacheAreaStats(usedBytes = usedBytes, maximumBytes = area.maximumBytes)
+    }
+
+    /**
+     * Scanning the whole cache directory costs one stat per file, which is far too expensive to
+     * repeat for every thumbnail the picker grid requests. Amortise it over many downloads instead.
+     */
+    private fun pruneIfDue(area: Area, directory: File, keep: File) {
+        val written = bytesSincePrune.getOrPut(area) { AtomicLong() }.addAndGet(keep.length())
+        if (written < area.maximumBytes / PRUNE_INTERVAL_DIVISOR) return
+        val guard = pruning.getOrPut(area) { AtomicBoolean() }
+        if (!guard.compareAndSet(false, true)) return
+        try {
+            bytesSincePrune.getValue(area).set(0L)
+            prune(directory, area.maximumBytes, keep)
+        } finally {
+            guard.set(false)
+        }
     }
 
     private fun prune(directory: File, maximumBytes: Long, keep: File) {
@@ -89,6 +118,10 @@ class MediaDiskCache(context: Context) {
     enum class Area(val directory: String, val maximumBytes: Long) {
         PREVIEW("previews", 256L * 1024L * 1024L),
         ORIGINAL("originals", 2L * 1024L * 1024L * 1024L),
+    }
+
+    private companion object {
+        const val PRUNE_INTERVAL_DIVISOR = 16L
     }
 }
 

@@ -24,6 +24,7 @@ import io.github.immichmediapicker.data.Page
 import io.github.immichmediapicker.data.RemoteQueryDeferredException
 import java.io.FileNotFoundException
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 @SuppressLint("InlinedApi") // CloudMediaProvider constants are inlined and safe on the Android 14 minimum.
 class ImmichCloudMediaProvider : CloudMediaProvider() {
@@ -348,8 +349,18 @@ class ImmichCloudMediaProvider : CloudMediaProvider() {
         val repo = repository
         val resolver = context?.contentResolver ?: return
         val notifyUri = "content://${requireNotNull(context).packageName}.cloudmedia".toUri()
+        if (!SYNC_IN_FLIGHT.compareAndSet(false, true)) return
         SYNC_EXECUTOR.execute {
-            if (runCatching { repo.pollChanges() }.getOrDefault(false)) {
+            val changed = try {
+                runCatching { repo.pollChanges() }.getOrDefault(false)
+            } finally {
+                SYNC_IN_FLIGHT.set(false)
+            }
+            if (changed) {
+                // The collection id and generation just moved, so the value cached for this sync
+                // pass is stale. Dropping it makes the next cursor advertise the new collection,
+                // which is how MediaProvider is told to restart rather than commit mixed data.
+                advertisedCollection = null
                 resolver.notifyChange(notifyUri, null)
             }
         }
@@ -401,6 +412,9 @@ class ImmichCloudMediaProvider : CloudMediaProvider() {
         val SYNC_EXECUTOR = Executors.newSingleThreadExecutor { runnable ->
             Thread(runnable, "immich-picker-sync").apply { isDaemon = true }
         }
+
+        /** Keeps a burst of picker callbacks from queueing one sync pass behind another. */
+        val SYNC_IN_FLIGHT = AtomicBoolean(false)
 
         val MEDIA_PROJECTION = arrayOf(
             CloudMediaProviderContract.MediaColumns.ID,

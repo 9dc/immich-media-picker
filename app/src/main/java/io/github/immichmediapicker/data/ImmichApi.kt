@@ -133,6 +133,7 @@ class ImmichApi(context: Context) {
         val json = executeJson(
             Request.Builder().url(ImmichUrl.endpoint(config.serverUrl, "assets", assetId)).get(),
             config,
+            timeoutSeconds = METADATA_QUERY_TIMEOUT_SECONDS,
         )
         return ImmichJson.parseAsset(json)
     }
@@ -183,6 +184,7 @@ class ImmichApi(context: Context) {
             config,
             destination,
             cancellationSignal,
+            ORIGINAL_DOWNLOAD_TIMEOUT_SECONDS,
         )
     }
 
@@ -196,7 +198,13 @@ class ImmichApi(context: Context) {
         val url = ImmichUrl.endpoint(config.serverUrl, "assets", assetId, "thumbnail").newBuilder()
             .addQueryParameter("size", size)
             .build()
-        download(Request.Builder().url(url).get(), config, destination, cancellationSignal)
+        download(
+            Request.Builder().url(url).get(),
+            config,
+            destination,
+            cancellationSignal,
+            PREVIEW_DOWNLOAD_TIMEOUT_SECONDS,
+        )
     }
 
     fun downloadPersonThumbnail(
@@ -210,6 +218,7 @@ class ImmichApi(context: Context) {
             config,
             destination,
             cancellationSignal,
+            PREVIEW_DOWNLOAD_TIMEOUT_SECONDS,
         )
     }
 
@@ -247,9 +256,11 @@ class ImmichApi(context: Context) {
         config: ImmichConfig,
         destination: File,
         cancellationSignal: CancellationSignal?,
+        timeoutSeconds: Long,
     ) {
         cancellationSignal?.throwIfCanceled()
         val call = client.newCall(authenticated(request.header("Accept", "*/*"), config).build())
+        call.timeout().timeout(timeoutSeconds, TimeUnit.SECONDS)
         cancellationSignal?.setOnCancelListener(call::cancel)
         try {
             call.execute().use { response ->
@@ -296,6 +307,11 @@ class ImmichApi(context: Context) {
         const val HTTP_CACHE_BYTES = 128L * 1024L * 1024L
         const val METADATA_QUERY_TIMEOUT_SECONDS = 4L
         const val ASSET_QUERY_TIMEOUT_SECONDS = METADATA_QUERY_TIMEOUT_SECONDS
+
+        // Thumbnails are requested a screenful at a time and each request occupies a binder
+        // thread, so they must give up long before the 60s default call timeout.
+        const val PREVIEW_DOWNLOAD_TIMEOUT_SECONDS = 15L
+        const val ORIGINAL_DOWNLOAD_TIMEOUT_SECONDS = 120L
     }
 
     private data class ImmichRequestAuth(val origin: HttpUrl, val apiKey: String)

@@ -73,12 +73,14 @@ class LocalMediaIndex(context: Context) {
     }
 
     fun find(asset: ImmichAsset): Uri? {
-        if (!hasPermissionFor(asset)) return null
-        val fileName = asset.originalFileName?.trim()?.takeIf(String::isNotEmpty) ?: return null
+        // Checked before the permission lookup: find() runs once per row of every media cursor, and
+        // the snapshot check is a plain field read while a permission check is not.
         val index = readySnapshot() ?: run {
             warm()
             return null
         }
+        if (!hasPermissionFor(asset)) return null
+        val fileName = asset.originalFileName?.trim()?.takeIf(String::isNotEmpty) ?: return null
         if (asset.sizeBytes > 1L) {
             val exactMatches = index.exact[ExactKey(fileName.normalized(), asset.sizeBytes)].orEmpty()
             if (exactMatches.size == 1) return exactMatches.single().uri
