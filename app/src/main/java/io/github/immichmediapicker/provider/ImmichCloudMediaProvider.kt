@@ -17,7 +17,6 @@ import android.provider.CloudMediaProvider
 import android.provider.CloudMediaProviderContract
 import android.util.Log
 import androidx.annotation.RequiresApi
-import androidx.core.net.toUri
 import io.github.immichmediapicker.data.ImmichAsset
 import io.github.immichmediapicker.data.ImmichRepository
 import io.github.immichmediapicker.data.Page
@@ -83,10 +82,15 @@ class ImmichCloudMediaProvider : CloudMediaProvider() {
         val albumId = extras.getString(CloudMediaProviderContract.EXTRA_ALBUM_ID)
         val pageSize = extras.pageSize(DEFAULT_PAGE_SIZE)
         val pageToken = extras.getString(CloudMediaProviderContract.EXTRA_PAGE_TOKEN)
+        // Present on incremental syncs. MediaProvider rejects a cursor that does not list it as
+        // honored, and handles that by wiping the whole Immich catalog and rebuilding it, which
+        // drops Immich from any picker that is open at the time.
+        val sinceGeneration = extras.takeIf { it.containsKey(CloudMediaProviderContract.EXTRA_SYNC_GENERATION) }
+            ?.getLong(CloudMediaProviderContract.EXTRA_SYNC_GENERATION)
         val collection = queryCollection()
         val page = safelyQuery {
             if (albumId == null) {
-                repository.queryAssets(pageSize, pageToken)
+                repository.queryAssets(pageSize, pageToken, sinceGeneration)
             } else {
                 repository.queryAlbumAssets(albumId, pageSize, pageToken)
             }
@@ -99,6 +103,7 @@ class ImmichCloudMediaProvider : CloudMediaProvider() {
                         add(CloudMediaProviderContract.EXTRA_PAGE_SIZE)
                         add(CloudMediaProviderContract.EXTRA_PAGE_TOKEN)
                         if (albumId != null) add(CloudMediaProviderContract.EXTRA_ALBUM_ID)
+                        if (sinceGeneration != null) add(CloudMediaProviderContract.EXTRA_SYNC_GENERATION)
                     },
                 )
             }
@@ -360,8 +365,6 @@ class ImmichCloudMediaProvider : CloudMediaProvider() {
 
     private fun scheduleSyncCheck() {
         val repo = repository
-        val resolver = context?.contentResolver ?: return
-        val notifyUri = "content://${requireNotNull(context).packageName}.cloudmedia".toUri()
         if (!SYNC_IN_FLIGHT.compareAndSet(false, true)) return
         SYNC_EXECUTOR.execute {
             val changed = try {
@@ -374,7 +377,7 @@ class ImmichCloudMediaProvider : CloudMediaProvider() {
                 // pass is stale. Dropping it makes the next cursor advertise the new collection,
                 // which is how MediaProvider is told to restart rather than commit mixed data.
                 advertisedCollection = null
-                resolver.notifyChange(notifyUri, null)
+                repo.notifyPickerOfChanges()
             }
         }
     }

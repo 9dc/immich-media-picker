@@ -58,6 +58,7 @@ class ImmichApi(context: Context) {
         pageSize: Int,
         albumId: String? = null,
         personId: String? = null,
+        updatedAfterMillis: Long? = null,
     ): Page<ImmichAsset> {
         val page = pageToken?.toIntOrNull()?.coerceAtLeast(1) ?: 1
         val size = pageSize.coerceIn(1, 1_000)
@@ -68,6 +69,7 @@ class ImmichApi(context: Context) {
             .put("withExif", true)
         if (albumId != null) body.put("albumIds", JSONArray().put(albumId))
         if (personId != null) body.put("personIds", JSONArray().put(personId))
+        if (updatedAfterMillis != null) body.put("updatedAfter", isoInstant(updatedAfterMillis))
         val json = executeJson(
             Request.Builder()
                 .url(ImmichUrl.endpoint(config.serverUrl, "search", "metadata"))

@@ -7,6 +7,7 @@ import android.graphics.Point
 import android.net.Uri
 import android.os.CancellationSignal
 import android.os.ParcelFileDescriptor
+import android.provider.MediaStore
 import android.util.Log
 import io.github.immichmediapicker.local.LocalMediaIndex
 import java.io.File
@@ -95,8 +96,8 @@ class ImmichRepository private constructor(context: Context) {
     }
 
     fun collectionId(): String {
-        val config = credentials.load() ?: return "immich-unconfigured-v1"
-        val identity = "${config.serverUrl}|${config.accountId}|provider-v3|${syncState.collectionEpoch}"
+        val account = credentials.account() ?: return "immich-unconfigured-v1"
+        val identity = "${account.serverUrl}|${account.accountId}|provider-v3|${syncState.collectionEpoch}"
         val digest = MessageDigest.getInstance("SHA-256")
             .digest(identity.toByteArray(Charsets.UTF_8))
             .take(12)
@@ -106,7 +107,26 @@ class ImmichRepository private constructor(context: Context) {
 
     fun generation(): Long = syncState.generation
 
-    fun accountName(): String = credentials.load()?.accountName ?: "Immich — setup required"
+    fun accountName(): String = credentials.account()?.accountName ?: "Immich — setup required"
+
+    /**
+     * Tells MediaProvider that the library changed. A plain ContentResolver.notifyChange on the
+     * provider's own URI is not observed by anyone, so MediaProvider used to find out only when
+     * the next picker opened — and then reset right in front of the user. This also lets it sync
+     * proactively in the background.
+     */
+    fun notifyPickerOfChanges() {
+        runCatching {
+            MediaStore.notifyCloudMediaChangedEvent(
+                appContext.contentResolver,
+                "${appContext.packageName}.cloudmedia",
+                collectionId(),
+            )
+        }.onFailure {
+            // Thrown when this app is not the selected cloud provider, which is fine.
+            Log.d(TAG, "Cloud media change notification not delivered: ${it.javaClass.simpleName}")
+        }
+    }
 
     fun pollChanges(force: Boolean = false): Boolean {
         val config = credentials.load() ?: return false
@@ -120,7 +140,7 @@ class ImmichRepository private constructor(context: Context) {
             return try {
                 val delta = api.sync(config)
                 val oldGeneration = syncState.generation
-                syncState.record(delta)
+                syncState.record(delta, observedThroughMillis = now)
                 if (delta.acknowledgements.isNotEmpty()) {
                     try {
                         api.acknowledge(config, delta.acknowledgements)
@@ -170,8 +190,19 @@ class ImmichRepository private constructor(context: Context) {
 
     fun deletedSince(generation: Long): List<String> = syncState.deletedSince(generation)
 
-    fun queryAssets(pageSize: Int, pageToken: String?): Page<ImmichAsset> {
-        val page = remoteQueries.query { api.assets(requireConfig(), pageToken, pageSize) }
+    /**
+     * With [sinceGeneration] set this answers an incremental sync: only assets updated after that
+     * generation's baseline are returned. If the baseline is unknown the whole library is listed,
+     * which is a valid (if slower) superset. Either way the argument counts as honored, which
+     * MediaProvider insists on — without it, it wipes and rebuilds the entire Immich catalog.
+     */
+    fun queryAssets(pageSize: Int, pageToken: String?, sinceGeneration: Long? = null): Page<ImmichAsset> {
+        val updatedAfter = sinceGeneration
+            ?.let(syncState::generationBaseline)
+            ?.let { (it - CLOCK_SKEW_MARGIN_MS).coerceAtLeast(0L) }
+        val page = remoteQueries.query {
+            api.assets(requireConfig(), pageToken, pageSize, updatedAfterMillis = updatedAfter)
+        }
         remember(page.items)
         return page
     }
@@ -404,7 +435,7 @@ class ImmichRepository private constructor(context: Context) {
         syncState.deltaCheckpointMillis = now
         syncState.lastFallbackRefreshMillis = now
         if (delta.eventCount == 0) return false
-        syncState.record(delta)
+        syncState.record(delta, observedThroughMillis = now)
         clearRuntimeCaches(clearFiles = false)
         return true
     }
@@ -442,7 +473,7 @@ class ImmichRepository private constructor(context: Context) {
         syncState.lastFallbackRefreshMillis = now
         syncState.lastCollectionResetMillis = now
         syncState.deltaCheckpointMillis = now
-        syncState.bumpCollectionEpoch()
+        syncState.bumpCollectionEpoch(now)
         clearRuntimeCaches(clearFiles = false)
     }
 
@@ -459,7 +490,13 @@ class ImmichRepository private constructor(context: Context) {
         const val PERSON_MEDIA_PREFIX = "person:"
         private const val TAG = "ImmichRepository"
         private const val SYNC_POLL_INTERVAL_MS = 30_000L
-        private const val FALLBACK_RESET_INTERVAL_MS = 24L * 60L * 60L * 1_000L
+        // Trashed assets are already caught by the change poll; the rebuild only exists to drop
+        // assets deleted outright. Each one empties the Immich tab while it runs, so keep it rare.
+        private const val FALLBACK_RESET_INTERVAL_MS = 7L * 24L * 60L * 60L * 1_000L
+
+        // Baselines are phone time, Immich's updatedAt is server time. Re-reading a few extra
+        // assets is harmless; missing a change because the clocks disagree is not.
+        private const val CLOCK_SKEW_MARGIN_MS = 10L * 60L * 1_000L
         // Immich 3.x refuses its sync endpoints for API-key auth outright, so this probe usually
         // never succeeds. Keep it rare: it only exists so a server that starts allowing it, or a
         // genuinely transient failure, is picked up without reconnecting.

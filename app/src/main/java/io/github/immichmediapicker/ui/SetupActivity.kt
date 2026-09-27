@@ -486,10 +486,7 @@ class SetupActivity : AppCompatActivity() {
     }
 
     private fun notifyProviderChanged() {
-        contentResolver.notifyChange(
-            "content://${BuildConfig.APPLICATION_ID}.cloudmedia".toUri(),
-            null,
-        )
+        repository.notifyPickerOfChanges()
     }
 
     companion object {

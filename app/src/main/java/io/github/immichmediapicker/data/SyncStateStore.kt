@@ -47,20 +47,37 @@ class SyncStateStore(context: Context) {
         }
     }
 
+    /**
+     * Records a detected change as a new generation. [observedThroughMillis] is the moment up to
+     * which the change check looked, and becomes the new generation's baseline: everything changed
+     * after it belongs to a later generation. See [generationBaseline].
+     */
     @Synchronized
-    fun record(delta: SyncDelta): Long {
+    fun record(delta: SyncDelta, observedThroughMillis: Long): Long {
         if (delta.eventCount == 0) return generation
         val next = generation + 1L
         val deletions = readDeletions()
         delta.deletedAssetIds.forEach { deletions[it] = next }
         val oldestToKeep = (next - DELETION_GENERATIONS_TO_KEEP).coerceAtLeast(0L)
         deletions.entries.removeAll { it.value < oldestToKeep }
+        val baselines = readBaselines()
+        baselines[next] = observedThroughMillis
+        val oldestBaselineToKeep = next - BASELINE_GENERATIONS_TO_KEEP
+        baselines.keys.removeAll { it < oldestBaselineToKeep }
         preferences.edit {
             putLong(KEY_GENERATION, next)
             putString(KEY_DELETIONS, JSONObject(deletions as Map<*, *>).toString())
+            putString(KEY_BASELINES, baselinesJson(baselines))
         }
         return next
     }
+
+    /**
+     * The time up to which [generation] already reflects every change, or null if unknown. An
+     * incremental sync from that generation only needs the assets updated after this moment.
+     */
+    @Synchronized
+    fun generationBaseline(generation: Long): Long? = readBaselines()[generation]
 
     @Synchronized
     fun deletedSince(previousGeneration: Long): List<String> =
@@ -78,15 +95,33 @@ class SyncStateStore(context: Context) {
     }
 
     @Synchronized
-    fun bumpCollectionEpoch(): Long {
+    fun bumpCollectionEpoch(nowMillis: Long): Long {
         val next = collectionEpoch + 1L
         preferences.edit {
             putLong(KEY_COLLECTION_EPOCH, next)
             putLong(KEY_GENERATION, 1L)
             remove(KEY_DELETIONS)
+            // The rebuild that follows reads the whole library after this moment.
+            putString(KEY_BASELINES, baselinesJson(mapOf(1L to nowMillis)))
         }
         return next
     }
+
+    private fun readBaselines(): MutableMap<Long, Long> {
+        val raw = preferences.getString(KEY_BASELINES, null) ?: return linkedMapOf()
+        val json = runCatching { JSONObject(raw) }.getOrNull() ?: return linkedMapOf()
+        return linkedMapOf<Long, Long>().apply {
+            json.keys().forEach { key ->
+                val generation = key.toLongOrNull() ?: return@forEach
+                val millis = json.optLong(key, -1L)
+                if (millis >= 0L) put(generation, millis)
+            }
+        }
+    }
+
+    private fun baselinesJson(baselines: Map<Long, Long>): String =
+        JSONObject().apply { baselines.forEach { (generation, millis) -> put(generation.toString(), millis) } }
+            .toString()
 
     private fun readDeletions(): MutableMap<String, Long> {
         val raw = preferences.getString(KEY_DELETIONS, null) ?: return linkedMapOf()
@@ -107,6 +142,10 @@ class SyncStateStore(context: Context) {
         const val KEY_SYNC_STREAM_RETRY_AT = "sync_stream_retry_at"
         const val KEY_DELTA_CHECKPOINT = "delta_checkpoint"
         const val KEY_DELETIONS = "deletions"
+        const val KEY_BASELINES = "generation_baselines"
         const val DELETION_GENERATIONS_TO_KEEP = 8L
+
+        // Older baselines only turn an incremental sync into a full re-read, never a reset.
+        const val BASELINE_GENERATIONS_TO_KEEP = 64L
     }
 }

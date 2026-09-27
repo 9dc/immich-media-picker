@@ -43,6 +43,22 @@ class CredentialStore(context: Context) {
 
     fun load(): ImmichConfig? = cached ?: decrypt()?.also { cached = it }
 
+    /**
+     * The saved account, read without touching the Keystore. The picker's collection id is derived
+     * from this, so a transient decryption failure must not make the account look disconnected:
+     * that would change the collection id and make MediaProvider throw its whole cache away.
+     */
+    fun account(): SavedAccount? {
+        cached?.let { return SavedAccount(it.serverUrl, it.accountId, it.accountName) }
+        val serverUrl = preferences.getString(KEY_SERVER_URL, null) ?: return null
+        val accountId = preferences.getString(KEY_ACCOUNT_ID, null) ?: return null
+        if (preferences.getString(KEY_API_KEY_CIPHER, null) == null) return null
+        val accountName = preferences.getString(KEY_ACCOUNT_NAME, null) ?: "Immich"
+        return SavedAccount(serverUrl, accountId, accountName)
+    }
+
+    data class SavedAccount(val serverUrl: String, val accountId: String, val accountName: String)
+
     @Synchronized
     private fun decrypt(): ImmichConfig? {
         cached?.let { return it }
