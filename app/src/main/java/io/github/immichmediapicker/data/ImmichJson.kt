@@ -34,9 +34,18 @@ object ImmichJson {
         val root = JSONObject(json)
         val assets = root.optJSONObject("assets") ?: root
         val array = assets.optJSONArray("items") ?: JSONArray()
+        // The motion part of a live photo is a separate asset. Newer servers mark it hidden, older
+        // ones only reveal it through the still's livePhotoVideoId, so drop those ids as well.
+        val livePhotoVideoIds = buildSet {
+            for (index in 0 until array.length()) {
+                array.optJSONObject(index)?.nullableString("livePhotoVideoId")?.let(::add)
+            }
+        }
         val items = buildList {
             for (index in 0 until array.length()) {
-                parseAsset(array.optJSONObject(index))?.let(::add)
+                parseAsset(array.optJSONObject(index))
+                    ?.takeUnless { it.id in livePhotoVideoIds }
+                    ?.let(::add)
             }
         }
         val explicitNext = if (assets.has("nextPage") && !assets.isNull("nextPage")) {
@@ -44,7 +53,9 @@ object ImmichJson {
         } else {
             null
         }
-        val next = explicitNext ?: if (!assets.has("nextPage") && items.size >= requestedSize) {
+        // Count what the server sent, not what survived filtering, or a page that happened to
+        // contain hidden assets would look like the last one.
+        val next = explicitNext ?: if (!assets.has("nextPage") && array.length() >= requestedSize) {
             (requestedPage + 1).toString()
         } else {
             null
@@ -158,6 +169,11 @@ object ImmichJson {
         value ?: return null
         val id = value.optString("id")
         if (id.isBlank() || value.optBoolean("isTrashed", false) || value.optBoolean("isOffline", false)) {
+            return null
+        }
+        // "hidden" is the video half of a live photo, "locked" is Immich's locked folder.
+        val visibility = value.nullableString("visibility")
+        if (visibility == "hidden" || visibility == "locked" || !value.optBoolean("isVisible", true)) {
             return null
         }
         val type = value.optString("type", "IMAGE")

@@ -48,6 +48,29 @@ class ImmichJsonTest {
     }
 
     @Test
+    fun `drops the video half of live photos`() {
+        val json = """
+            {
+              "assets": {
+                "items": [
+                  {"id": "still", "type": "IMAGE", "visibility": "timeline", "livePhotoVideoId": "motion-old"},
+                  {"id": "motion-new", "type": "VIDEO", "visibility": "hidden"},
+                  {"id": "motion-old", "type": "VIDEO"},
+                  {"id": "motion-v1", "type": "VIDEO", "isVisible": false},
+                  {"id": "locked", "type": "IMAGE", "visibility": "locked"},
+                  {"id": "archived", "type": "IMAGE", "visibility": "archive"}
+                ]
+              }
+            }
+        """.trimIndent()
+
+        val page = ImmichJson.parseAssetPage(json, requestedPage = 1, requestedSize = 6)
+
+        assertEquals(listOf("still", "archived"), page.items.map { it.id })
+        assertEquals("2", page.nextPageToken)
+    }
+
+    @Test
     fun `parses v2 duration and EXIF dimensions`() {
         val json = """
             {
