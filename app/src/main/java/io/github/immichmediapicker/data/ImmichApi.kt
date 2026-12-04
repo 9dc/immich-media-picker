@@ -83,33 +83,54 @@ class ImmichApi(context: Context) {
     /**
      * Assets created or modified since [sinceMillis]. Immich blocks its sync stream for API-key
      * auth, so this filter is how a key-authenticated client detects changes at all.
+     * Purpose: obtain changed assets within the polling job's cancellable lifetime.
+     * Invocation: ImmichRepository.pollDelta.
+     * Contract: pass the job signal through the metadata request without altering paging.
+     * Verification: stop a job during this query and confirm its HTTP call is cancelled.
      */
-    fun assetsChangedSince(config: ImmichConfig, sinceMillis: Long, pageSize: Int): Page<ImmichAsset> {
-        val json = deltaQuery(config, pageSize, null) { it.put("updatedAfter", isoInstant(sinceMillis)) }
+    fun assetsChangedSince(
+        config: ImmichConfig,
+        sinceMillis: Long,
+        pageSize: Int,
+        cancellationSignal: CancellationSignal? = null,
+    ): Page<ImmichAsset> {
+        val json = deltaQuery(config, pageSize, null, cancellationSignal) { it.put("updatedAfter", isoInstant(sinceMillis)) }
         return ImmichJson.parseAssetPage(json, 1, pageSize)
     }
 
     /**
      * Ids of assets moved to the trash since [sinceMillis]. Assets deleted outright, bypassing the
      * trash, are not reported by any key-accessible endpoint and need a full collection rebuild.
+     * Purpose: obtain one cancellable page of fallback deletions.
+     * Invocation: ImmichRepository.pollDelta's bounded page loop.
+     * Contract: cancellation reaches the current HTTP call before any checkpoint is advanced.
+     * Verification: cancel a later deletion page and retry from the original checkpoint.
      */
     fun assetIdsTrashedSince(
         config: ImmichConfig,
         sinceMillis: Long,
         pageSize: Int,
         pageToken: String?,
+        cancellationSignal: CancellationSignal? = null,
     ): Page<String> {
         val page = pageToken?.toIntOrNull()?.coerceAtLeast(1) ?: 1
-        val json = deltaQuery(config, pageSize, pageToken) {
+        val json = deltaQuery(config, pageSize, pageToken, cancellationSignal) {
             it.put("trashedAfter", isoInstant(sinceMillis)).put("withDeleted", true)
         }
         return ImmichJson.parseAssetIdPage(json, page, pageSize)
     }
 
+    /**
+     * Purpose: share the job signal across both kinds of fallback metadata query.
+     * Invocation: changed-assets and trashed-assets page methods.
+     * Contract: preserve existing filters/timeouts and route cancellation into executeText.
+     * Verification: exercise cancellation through both public delta-query methods.
+     */
     private fun deltaQuery(
         config: ImmichConfig,
         pageSize: Int,
         pageToken: String?,
+        cancellationSignal: CancellationSignal?,
         filter: (JSONObject) -> JSONObject,
     ): String {
         val page = pageToken?.toIntOrNull()?.coerceAtLeast(1) ?: 1
@@ -123,6 +144,7 @@ class ImmichApi(context: Context) {
                 .post(filter(body).toString().jsonBody()),
             config,
             timeoutSeconds = DELTA_QUERY_TIMEOUT_SECONDS,
+            cancellationSignal = cancellationSignal,
         )
     }
 
@@ -195,7 +217,13 @@ class ImmichApi(context: Context) {
         return ImmichJson.parseAsset(json)
     }
 
-    fun sync(config: ImmichConfig): SyncDelta {
+    /**
+     * Purpose: read the sync stream without escaping the owning job's lifetime.
+     * Invocation: normal polling and the stream-recovery probe.
+     * Contract: share the caller's signal with the existing eight-second HTTP request.
+     * Verification: cancel before the stream completes and ensure no partial delta is recorded.
+     */
+    fun sync(config: ImmichConfig, cancellationSignal: CancellationSignal? = null): SyncDelta {
         val body = JSONObject().put(
             "types",
             JSONArray(
@@ -214,18 +242,31 @@ class ImmichApi(context: Context) {
                 .post(body.toString().jsonBody()),
             config,
             timeoutSeconds = 8,
+            cancellationSignal = cancellationSignal,
         )
         return ImmichJson.parseSyncStream(lines)
     }
 
-    fun acknowledge(config: ImmichConfig, acknowledgements: List<String>) {
+    /**
+     * Purpose: acknowledge complete stream batches while respecting job cancellation.
+     * Invocation: ImmichRepository.pollChanges after recording the delta.
+     * Contract: check between chunks and cancel the active HTTP call when the job stops.
+     * Verification: stop during an acknowledgment batch; no later chunk may be sent by that run.
+     */
+    fun acknowledge(
+        config: ImmichConfig,
+        acknowledgements: List<String>,
+        cancellationSignal: CancellationSignal? = null,
+    ) {
         acknowledgements.chunked(1_000).forEach { chunk ->
+            cancellationSignal?.throwIfCanceled()
             val body = JSONObject().put("acks", JSONArray(chunk))
             executeText(
                 Request.Builder()
                     .url(ImmichUrl.endpoint(config.serverUrl, "sync", "ack"))
                     .post(body.toString().jsonBody()),
                 config,
+                cancellationSignal = cancellationSignal,
             )
         }
     }
@@ -279,32 +320,54 @@ class ImmichApi(context: Context) {
         )
     }
 
+    /**
+     * Purpose: retain JSON headers while forwarding optional job cancellation.
+     * Invocation: metadata requests, including fallback sync polling.
+     * Contract: the signal listener belongs to executeText; ordinary queries remain compatible.
+     * Verification: check cancelled polling and existing uncancelled metadata callers.
+     */
     private fun executeJson(
         request: Request.Builder,
         config: ImmichConfig,
         timeoutSeconds: Long? = null,
+        cancellationSignal: CancellationSignal? = null,
     ): String = executeText(
         request.header("Accept", "application/json"),
         config,
         timeoutSeconds,
+        cancellationSignal,
     )
 
+    /**
+     * Purpose: allow JobService to cancel sync HTTP as reliably as media downloads.
+     * Invocation: metadata requests and all stream, acknowledgment, and fallback-poll branches.
+     * Contract: one sequential call owns the signal listener and always removes it on exit.
+     * Verification: cancel a slow sync and confirm the call ends without advancing its checkpoint.
+     */
     private fun executeText(
         request: Request.Builder,
         config: ImmichConfig,
         timeoutSeconds: Long? = null,
+        cancellationSignal: CancellationSignal? = null,
     ): String {
+        cancellationSignal?.throwIfCanceled()
         val call = client.newCall(authenticated(request, config).build())
         if (timeoutSeconds != null) call.timeout().timeout(timeoutSeconds, TimeUnit.SECONDS)
-        call.execute().use { response ->
-            val body = response.body?.string().orEmpty()
-            if (!response.isSuccessful) {
-                throw ImmichApiException(
-                    response.code,
-                    ImmichJson.parseError(body, "Immich returned HTTP ${response.code}"),
-                )
+        cancellationSignal?.setOnCancelListener(call::cancel)
+        try {
+            call.execute().use { response ->
+                val body = response.body?.string().orEmpty()
+                cancellationSignal?.throwIfCanceled()
+                if (!response.isSuccessful) {
+                    throw ImmichApiException(
+                        response.code,
+                        ImmichJson.parseError(body, "Immich returned HTTP ${response.code}"),
+                    )
+                }
+                return body
             }
-            return body
+        } finally {
+            cancellationSignal?.setOnCancelListener(null)
         }
     }
 

@@ -32,6 +32,12 @@
             </intent-filter>
         </activity>
 
+        <!-- Owns cancellable indexing and sync work after a provider callback returns. -->
+        <service
+            android:name=".work.ProviderWorkService"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
+
         <provider
             android:name=".provider.ImmichCloudMediaProvider"
             android:authorities="${applicationId}.cloudmedia"
