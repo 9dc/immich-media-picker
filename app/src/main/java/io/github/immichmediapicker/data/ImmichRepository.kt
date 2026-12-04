@@ -128,22 +128,31 @@ class ImmichRepository private constructor(context: Context) {
         }
     }
 
-    fun pollChanges(force: Boolean = false): Boolean {
+    /**
+     * Purpose: poll changes within the provider job's cancellable execution window.
+     * Invocation: ProviderWorkService; existing callers may omit cancellation.
+     * Contract: cancellation reaches every HTTP branch and is not converted into sync fallback.
+     * Verification: stop during stream, acknowledgments, or fallback paging; checkpoints must not
+     * advance from an incomplete fallback page set.
+     */
+    fun pollChanges(force: Boolean = false, cancellationSignal: CancellationSignal? = null): Boolean {
         val config = credentials.load() ?: return false
         synchronized(pollLock) {
+            cancellationSignal?.throwIfCanceled()
             val now = System.currentTimeMillis()
             if (!force && now - syncState.lastPollMillis < SYNC_POLL_INTERVAL_MS) return false
             syncState.lastPollMillis = now
-            if (syncState.syncStreamUnavailable && !syncStreamRecovered(config, now)) {
-                return refreshWithoutSyncStream(config, now, force)
+            if (syncState.syncStreamUnavailable && !syncStreamRecovered(config, now, cancellationSignal)) {
+                return refreshWithoutSyncStream(config, now, force, cancellationSignal)
             }
             return try {
-                val delta = api.sync(config)
+                val delta = api.sync(config, cancellationSignal)
+                cancellationSignal?.throwIfCanceled()
                 val oldGeneration = syncState.generation
                 syncState.record(delta, observedThroughMillis = now)
                 if (delta.acknowledgements.isNotEmpty()) {
                     try {
-                        api.acknowledge(config, delta.acknowledgements)
+                        api.acknowledge(config, delta.acknowledgements, cancellationSignal)
                     } catch (error: ImmichApiException) {
                         if (error.statusCode == 401 || error.statusCode == 403 || error.statusCode == 404) {
                             enableFallback(now)
@@ -164,9 +173,11 @@ class ImmichRepository private constructor(context: Context) {
                     false
                 }
             } catch (error: IOException) {
+                cancellationSignal?.throwIfCanceled()
                 Log.w(TAG, "Immich sync check failed: ${error.javaClass.simpleName}")
                 false
             } catch (error: RuntimeException) {
+                cancellationSignal?.throwIfCanceled()
                 Log.w(TAG, "Immich sync check failed: ${error.javaClass.simpleName}")
                 false
             }
@@ -265,6 +276,14 @@ class ImmichRepository private constructor(context: Context) {
     fun invalidateLocalMedia() = localMedia.invalidate()
 
     fun warmLocalMediaIndex() = localMedia.warm()
+
+    /**
+     * Purpose: expose job-owned index execution separately from requesting a warmup.
+     * Invocation: ProviderWorkService's index worker.
+     * Contract: pass through its cancellation signal; warm() remains the only scheduling entry.
+     * Verification: stop the index job while reading a cursor and confirm no candidate is published.
+     */
+    internal fun rebuildLocalMediaIndex(cancellationSignal: CancellationSignal) = localMedia.rebuild(cancellationSignal)
 
     @Throws(FileNotFoundException::class)
     fun openOriginal(assetId: String, cancellationSignal: CancellationSignal?): ParcelFileDescriptor {
@@ -395,16 +414,26 @@ class ImmichRepository private constructor(context: Context) {
      *
      * The probe deliberately discards the delta it fetches: nothing is acknowledged, so Immich
      * replays the same events on the next call through the normal path.
+     * Purpose: recover sync support without outliving the current job.
+     * Invocation: pollChanges when the stream is marked unavailable.
+     * Contract: job cancellation must escape instead of installing another fallback retry time.
+     * Verification: cancel a recovery probe before it updates the stored mode.
      */
-    private fun syncStreamRecovered(config: ImmichConfig, now: Long): Boolean {
+    private fun syncStreamRecovered(
+        config: ImmichConfig,
+        now: Long,
+        cancellationSignal: CancellationSignal?,
+    ): Boolean {
         if (now < syncState.syncStreamRetryAtMillis) return false
         return try {
-            api.sync(config)
+            api.sync(config, cancellationSignal)
+            cancellationSignal?.throwIfCanceled()
             syncState.syncStreamUnavailable = false
             syncState.syncStreamRetryAtMillis = 0L
             Log.i(TAG, "Immich sync stream is reachable again, resuming delta sync")
             true
         } catch (error: Exception) {
+            cancellationSignal?.throwIfCanceled()
             // Staying in fallback must not bump the collection epoch: a key that permanently lacks
             // the sync permission would otherwise trigger a full rebuild on every retry.
             syncState.syncStreamRetryAtMillis = now + SYNC_STREAM_RETRY_INTERVAL_MS
@@ -412,7 +441,19 @@ class ImmichRepository private constructor(context: Context) {
         }
     }
 
-    private fun refreshWithoutSyncStream(config: ImmichConfig, now: Long, force: Boolean): Boolean {
+    /**
+     * Purpose: poll changes for restricted keys within the current job's execution window.
+     * Invocation: pollChanges after a failed stream recovery probe.
+     * Contract: cancellation preserves the checkpoint; only a completed bounded poll advances it.
+     * Verification: stop between changed and trashed queries, then retry from the same checkpoint.
+     */
+    private fun refreshWithoutSyncStream(
+        config: ImmichConfig,
+        now: Long,
+        force: Boolean,
+        cancellationSignal: CancellationSignal?,
+    ): Boolean {
+        cancellationSignal?.throwIfCanceled()
         if (force || now - syncState.lastCollectionResetMillis >= FALLBACK_RESET_INTERVAL_MS) {
             resetCollection(now)
             return true
@@ -424,14 +465,16 @@ class ImmichRepository private constructor(context: Context) {
             return false
         }
         val delta = try {
-            pollDelta(config, since)
+            pollDelta(config, since, cancellationSignal)
         } catch (error: Exception) {
+            cancellationSignal?.throwIfCanceled()
             // Leave the checkpoint alone so the next poll still covers this window.
             Log.w(TAG, "Immich change poll failed: ${error.javaClass.simpleName}")
             return false
         }
         // `now` was captured before the queries ran, so the next window overlaps slightly rather
         // than skipping anything changed while they were in flight.
+        cancellationSignal?.throwIfCanceled()
         syncState.deltaCheckpointMillis = now
         syncState.lastFallbackRefreshMillis = now
         if (delta.eventCount == 0) return false
@@ -444,14 +487,19 @@ class ImmichRepository private constructor(context: Context) {
      * Reconstructs what the sync stream would have reported, using the two filters that do work
      * with API-key auth. A trashed-asset page count beyond [MAX_DELTA_PAGES] is reported as a bulk
      * change so the caller falls back to rebuilding rather than paging through it here.
+     * Purpose: collect the bounded fallback delta with cancellable HTTP calls.
+     * Invocation: refreshWithoutSyncStream on the job worker.
+     * Contract: every page shares the job signal; an interrupted page set cannot be committed.
+     * Verification: cancel during a trashed-assets page and check checkpoint preservation.
      */
-    private fun pollDelta(config: ImmichConfig, since: Long): SyncDelta {
-        val changed = api.assetsChangedSince(config, since, DELTA_PAGE_SIZE)
+    private fun pollDelta(config: ImmichConfig, since: Long, cancellationSignal: CancellationSignal?): SyncDelta {
+        val changed = api.assetsChangedSince(config, since, DELTA_PAGE_SIZE, cancellationSignal)
         val trashed = linkedSetOf<String>()
         var pageToken: String? = null
         var page = 0
         while (page < MAX_DELTA_PAGES) {
-            val result = api.assetIdsTrashedSince(config, since, DELTA_PAGE_SIZE, pageToken)
+            cancellationSignal?.throwIfCanceled()
+            val result = api.assetIdsTrashedSince(config, since, DELTA_PAGE_SIZE, pageToken, cancellationSignal)
             trashed += result.items
             pageToken = result.nextPageToken ?: break
             page++

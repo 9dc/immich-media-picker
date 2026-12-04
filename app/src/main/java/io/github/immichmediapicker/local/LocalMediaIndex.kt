@@ -6,26 +6,21 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.database.ContentObserver
 import android.net.Uri
+import android.os.CancellationSignal
 import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
 import androidx.core.content.ContextCompat
 import io.github.immichmediapicker.data.ImmichAsset
+import io.github.immichmediapicker.work.ProviderWork
 import java.util.Locale
-import java.util.concurrent.Executors
-import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 
 class LocalMediaIndex(context: Context) {
     private val appContext = context.applicationContext
     private val lock = Any()
-    private val warmScheduled = AtomicBoolean(false)
-    private val warmExecutor = Executors.newSingleThreadExecutor { runnable ->
-        Thread(runnable, "immich-local-media-index").apply {
-            isDaemon = true
-            priority = Thread.MIN_PRIORITY
-        }
-    }
+    private val publicationLock = Any()
+    private var invalidationGeneration = 0L
 
     @Volatile
     private var snapshot: Snapshot? = null
@@ -57,19 +52,37 @@ class LocalMediaIndex(context: Context) {
         ContextCompat.checkSelfPermission(appContext, Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED &&
             ContextCompat.checkSelfPermission(appContext, Manifest.permission.READ_MEDIA_VIDEO) == PackageManager.PERMISSION_GRANTED
 
-    fun invalidate() {
+    /**
+     * Purpose: reject a build that raced a media or permission change.
+     * Invocation: the media observer and the permission-result callback.
+     * Contract: only publication uses this short lock; queries never block the observer thread.
+     * Verification: invalidate during a rebuild; the job must retry without publishing that build.
+     */
+    fun invalidate() = synchronized(publicationLock) {
+        invalidationGeneration++
         snapshot = null
     }
 
+    /**
+     * Purpose: warm local matching without leaving a detached MediaStore scan in a cached process.
+     * Invocation: provider startup, permission grants, and cold or expired find() calls.
+     * Contract: coalesce requests through JobScheduler; the job owns execution and cancellation.
+     * Verification: repeated cursor rows must produce one pending index job.
+     */
     fun warm() {
-        if (!hasAnyMediaPermission() || !warmScheduled.compareAndSet(false, true)) return
-        warmExecutor.execute {
-            try {
-                currentSnapshot()
-            } finally {
-                warmScheduled.set(false)
-            }
-        }
+        if (ProviderWork.isIndexPending() || !hasAnyMediaPermission()) return
+        ProviderWork.requestIndex(appContext)
+    }
+
+    /**
+     * Purpose: execute the scheduled index scan under an Android-managed job lifetime.
+     * Invocation: ProviderWorkService's worker, never the main thread.
+     * Contract: cancellation and unavailable storage cannot publish an empty or partial index.
+     * Verification: stop a running job or detach a volume; the prior snapshot must remain intact.
+     */
+    internal fun rebuild(cancellationSignal: CancellationSignal) {
+        cancellationSignal.throwIfCanceled()
+        if (hasAnyMediaPermission()) currentSnapshot(cancellationSignal)
     }
 
     fun find(asset: ImmichAsset): Uri? {
@@ -107,12 +120,26 @@ class LocalMediaIndex(context: Context) {
         ContextCompat.checkSelfPermission(appContext, Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED ||
             ContextCompat.checkSelfPermission(appContext, Manifest.permission.READ_MEDIA_VIDEO) == PackageManager.PERMISSION_GRANTED
 
-    private fun currentSnapshot(): Snapshot {
+    /**
+     * Purpose: publish a complete snapshot only for the generation that started its build.
+     * Invocation: the index job; find() continues to use the previous completed snapshot.
+     * Contract: serialize scans, but hold the publication lock only for generation checks.
+     * Verification: cancellation, volume failure, and concurrent invalidation leave no partial index.
+     */
+    private fun currentSnapshot(cancellationSignal: CancellationSignal): Snapshot {
         val now = System.currentTimeMillis()
         snapshot?.takeIf { now - it.createdAtMillis < CACHE_TTL_MS }?.let { return it }
         synchronized(lock) {
             snapshot?.takeIf { now - it.createdAtMillis < CACHE_TTL_MS }?.let { return it }
-            return buildSnapshot(now).also { snapshot = it }
+            val generation = synchronized(publicationLock) { invalidationGeneration }
+            val next = buildSnapshot(now, cancellationSignal)
+            return synchronized(publicationLock) {
+                cancellationSignal.throwIfCanceled()
+                if (generation != invalidationGeneration) {
+                    throw MediaIndexRetryException("Local media changed during indexing")
+                }
+                next.also { snapshot = it }
+            }
         }
     }
 
@@ -122,13 +149,20 @@ class LocalMediaIndex(context: Context) {
         return current
     }
 
-    private fun buildSnapshot(createdAtMillis: Long): Snapshot {
+    /**
+     * Purpose: build both media collections as one cancellable snapshot.
+     * Invocation: currentSnapshot on the job worker.
+     * Contract: cancellation or a volume failure aborts the candidate; permission revocation
+     * retains the existing permission-filtered behavior.
+     * Verification: a missing video volume must not publish the image-only candidate.
+     */
+    private fun buildSnapshot(createdAtMillis: Long, cancellationSignal: CancellationSignal): Snapshot {
         val items = mutableListOf<LocalItem>()
         if (ContextCompat.checkSelfPermission(appContext, Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED) {
-            queryCollection(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, items)
+            queryCollection(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, items, cancellationSignal)
         }
         if (ContextCompat.checkSelfPermission(appContext, Manifest.permission.READ_MEDIA_VIDEO) == PackageManager.PERMISSION_GRANTED) {
-            queryCollection(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, items)
+            queryCollection(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, items, cancellationSignal)
         }
         return Snapshot(
             createdAtMillis = createdAtMillis,
@@ -152,7 +186,17 @@ class LocalMediaIndex(context: Context) {
         return matches.singleOrNull()
     }
 
-    private fun queryCollection(collection: Uri, destination: MutableList<LocalItem>) {
+    /**
+     * Purpose: read MediaStore without crashing when its volume is temporarily detached.
+     * Invocation: buildSnapshot for images and video.
+     * Contract: propagate cancellation; retry known volume failures and preserve other query errors.
+     * Verification: recorded missing-volume messages are covered by MediaIndexFailureTest.
+     */
+    private fun queryCollection(
+        collection: Uri,
+        destination: MutableList<LocalItem>,
+        cancellationSignal: CancellationSignal,
+    ) {
         val projection = arrayOf(
             MediaStore.MediaColumns._ID,
             MediaStore.MediaColumns.DISPLAY_NAME,
@@ -167,6 +211,7 @@ class LocalMediaIndex(context: Context) {
                 "${MediaStore.MediaColumns.IS_PENDING}=0",
                 null,
                 null,
+                cancellationSignal,
             )?.use { cursor ->
                 val idColumn = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)
                 val nameColumn = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DISPLAY_NAME)
@@ -174,6 +219,7 @@ class LocalMediaIndex(context: Context) {
                 val dateColumn = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DATE_TAKEN)
                 val mimeColumn = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.MIME_TYPE)
                 while (cursor.moveToNext()) {
+                    cancellationSignal.throwIfCanceled()
                     val name = cursor.getString(nameColumn) ?: continue
                     val size = cursor.getLong(sizeColumn)
                     if (size <= 0L) continue
@@ -187,7 +233,9 @@ class LocalMediaIndex(context: Context) {
                         mimeType = cursor.getString(mimeColumn).orEmpty(),
                     )
                 }
-            }
+            } ?: throw MediaIndexRetryException("MediaStore returned no cursor")
+        } catch (error: IllegalArgumentException) {
+            rethrowMediaIndexFailure(error)
         } catch (_: SecurityException) {
             // The user may switch from full to selected-photo access while the provider is alive.
         }

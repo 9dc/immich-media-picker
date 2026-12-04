@@ -21,9 +21,8 @@ import io.github.immichmediapicker.data.ImmichAsset
 import io.github.immichmediapicker.data.ImmichRepository
 import io.github.immichmediapicker.data.Page
 import io.github.immichmediapicker.data.RemoteQueryDeferredException
+import io.github.immichmediapicker.work.ProviderWork
 import java.io.FileNotFoundException
-import java.util.concurrent.Executors
-import java.util.concurrent.atomic.AtomicBoolean
 
 @SuppressLint("InlinedApi") // CloudMediaProvider constants are inlined and safe on the Android 14 minimum.
 class ImmichCloudMediaProvider : CloudMediaProvider() {
@@ -35,16 +34,8 @@ class ImmichCloudMediaProvider : CloudMediaProvider() {
 
     override fun onCreate(): Boolean {
         val context = context ?: return false
-        // The picker's first onQueryMedia lands within milliseconds of process start, and the
-        // process is routinely killed between sessions. Without a head start the local-media
-        // snapshot is never ready in time, so every row goes out without a MEDIA_STORE_URI and
-        // MediaProvider caches it that way.
-        SYNC_EXECUTOR.execute {
-            runCatching {
-                val repository = ImmichRepository.get(context)
-                if (repository.isConfigured) repository.warmLocalMediaIndex()
-            }
-        }
+        // Request the same local-first head start, but let a cancellable Android job own the scan.
+        ProviderWork.requestIndex(context)
         return true
     }
 
@@ -361,25 +352,25 @@ class ImmichCloudMediaProvider : CloudMediaProvider() {
 
     private fun currentCollection() = CollectionVersion(repository.collectionId(), repository.generation())
 
-    private fun queryCollection() = advertisedCollection ?: currentCollection()
+    /**
+     * Purpose: drop a pinned collection after a background job changes its generation or identity.
+     * Invocation: every media query, including requests made before the next collection-info call.
+     * Contract: the job never retains a provider instance or delivers callbacks into a cached one.
+     * Verification: query after a sync change and confirm the new collection is advertised.
+     */
+    private fun queryCollection(): CollectionVersion {
+        val current = currentCollection()
+        return advertisedCollection?.takeIf { it == current } ?: current
+    }
 
+    /**
+     * Purpose: schedule sync without extending work beyond the provider callback's known lifetime.
+     * Invocation: onGetMediaCollectionInfo for a configured account.
+     * Contract: duplicate requests coalesce; JobService owns cancellation and notifications.
+     * Verification: background the picker during slow polling and inspect job stop/cancel behavior.
+     */
     private fun scheduleSyncCheck() {
-        val repo = repository
-        if (!SYNC_IN_FLIGHT.compareAndSet(false, true)) return
-        SYNC_EXECUTOR.execute {
-            val changed = try {
-                runCatching { repo.pollChanges() }.getOrDefault(false)
-            } finally {
-                SYNC_IN_FLIGHT.set(false)
-            }
-            if (changed) {
-                // The collection id and generation just moved, so the value cached for this sync
-                // pass is stale. Dropping it makes the next cursor advertise the new collection,
-                // which is how MediaProvider is told to restart rather than commit mixed data.
-                advertisedCollection = null
-                repo.notifyPickerOfChanges()
-            }
-        }
+        ProviderWork.requestSync(requireNotNull(context))
     }
 
     private fun Bundle.pageSize(default: Int, maximum: Int = MAX_PAGE_SIZE): Int =
@@ -431,13 +422,6 @@ class ImmichCloudMediaProvider : CloudMediaProvider() {
         const val PEOPLE_CATEGORY_ID = "immich:people"
         const val PEOPLE_AND_PETS_CATEGORY_TYPE = "com.android.providers.media.MEDIA_CATEGORY_TYPE_PEOPLE_AND_PETS"
         const val FACE_SUGGESTION_TYPE = "com.android.providers.media.SEARCH_SUGGESTION_FACE"
-
-        val SYNC_EXECUTOR = Executors.newSingleThreadExecutor { runnable ->
-            Thread(runnable, "immich-picker-sync").apply { isDaemon = true }
-        }
-
-        /** Keeps a burst of picker callbacks from queueing one sync pass behind another. */
-        val SYNC_IN_FLIGHT = AtomicBoolean(false)
 
         val MEDIA_PROJECTION = arrayOf(
             CloudMediaProviderContract.MediaColumns.ID,
