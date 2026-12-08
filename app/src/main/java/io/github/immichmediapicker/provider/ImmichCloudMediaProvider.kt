@@ -11,6 +11,7 @@ import android.graphics.Point
 import android.os.Binder
 import android.os.Bundle
 import android.os.CancellationSignal
+import android.os.OperationCanceledException
 import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.provider.CloudMediaProvider
@@ -203,7 +204,7 @@ class ImmichCloudMediaProvider : CloudMediaProvider() {
         val pageToken = extras.getString(CloudMediaProviderContract.EXTRA_PAGE_TOKEN)
         val collection = queryCollection()
         val personId = mediaSetId.removePrefix(ImmichRepository.PERSON_MEDIA_PREFIX)
-        val page = safelyQuery { repository.queryPersonAssets(personId, pageSize, pageToken) }
+        val page = searchQuery { repository.queryPersonAssets(personId, pageSize, pageToken) }
         return mediaCursor(page, collection.generation).apply {
             this.extras = pagedCollectionExtras(collection.id, page.nextPageToken)
         }
@@ -242,7 +243,7 @@ class ImmichCloudMediaProvider : CloudMediaProvider() {
         if (!suggestedMediaSetId.startsWith(ImmichRepository.PERSON_MEDIA_PREFIX)) {
             return searchCursor(collection, fallbackSearchText.orEmpty())
         }
-        val page = safelyQuery {
+        val page = searchQuery {
             repository.queryPersonAssets(
                 suggestedMediaSetId.removePrefix(ImmichRepository.PERSON_MEDIA_PREFIX),
                 pageSize,
@@ -270,7 +271,7 @@ class ImmichCloudMediaProvider : CloudMediaProvider() {
      * next page, so the page arguments are deliberately not among the honored args here.
      */
     private fun searchCursor(collection: CollectionVersion, searchText: String): Cursor {
-        val page = safelyQuery { repository.search(searchText) }
+        val page = searchQuery { repository.search(searchText) }
         return mediaCursor(page, collection.generation).apply {
             this.extras = collectionExtras(collection.id)
         }
@@ -339,6 +340,25 @@ class ImmichCloudMediaProvider : CloudMediaProvider() {
     private fun safelyQuery(block: () -> Page<ImmichAsset>): Page<ImmichAsset> {
         if (!repository.isConfigured) return Page(emptyList(), null)
         return runCatching(block).onFailure(::logProviderFailure).getOrDefault(Page(emptyList(), null))
+    }
+
+    /**
+     * Search and media-set results are cached by Android's photo picker per request: an empty
+     * cursor without a next page token is recorded as a completed search and never requested
+     * again (SearchResultsSyncWorker marks it SYNCED). A failed or deferred Immich request must
+     * therefore reach the picker as an error, which fails that sync run so the next search asks
+     * again, instead of being cached forever as "no results".
+     */
+    private fun searchQuery(block: () -> Page<ImmichAsset>): Page<ImmichAsset> {
+        if (!repository.isConfigured) return Page(emptyList(), null)
+        return try {
+            block()
+        } catch (error: OperationCanceledException) {
+            throw error
+        } catch (error: Exception) {
+            logProviderFailure(error)
+            throw IllegalStateException("Immich search request failed: ${error.javaClass.simpleName}", error)
+        }
     }
 
     private fun collectionExtras(collectionId: String, nextPageToken: String? = null): Bundle = Bundle().apply {
