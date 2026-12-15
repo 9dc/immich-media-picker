@@ -1,5 +1,6 @@
 package io.github.immichmediapicker.data
 
+import android.os.OperationCanceledException
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertThrows
 import org.junit.Test
@@ -46,5 +47,19 @@ class RemoteQueryGateTest {
         }
 
         assertEquals("retry", gate.query { "retry" })
+    }
+
+    @Test
+    fun `does not back off when a request is cancelled`() {
+        val gate = RemoteQueryGate(
+            retryDelayMillis = 30_000L,
+            shouldBackOff = { it !is OperationCanceledException },
+            nowMillis = { 1_000L },
+        )
+        assertThrows(OperationCanceledException::class.java) {
+            gate.query<Unit> { throw OperationCanceledException() }
+        }
+
+        assertEquals("still-open", gate.query { "still-open" })
     }
 }

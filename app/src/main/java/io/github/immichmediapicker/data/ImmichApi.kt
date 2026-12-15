@@ -57,7 +57,6 @@ class ImmichApi {
         pageSize: Int,
         albumId: String? = null,
         personId: String? = null,
-        assetType: String? = null,
         updatedAfterMillis: Long? = null,
         timeoutSeconds: Long = ASSET_QUERY_TIMEOUT_SECONDS,
         cancellationSignal: CancellationSignal? = null,
@@ -71,7 +70,6 @@ class ImmichApi {
             .put("withExif", true)
         if (albumId != null) body.put("albumIds", JSONArray().put(albumId))
         if (personId != null) body.put("personIds", JSONArray().put(personId))
-        if (assetType != null) body.put("type", assetType)
         if (updatedAfterMillis != null) body.put("updatedAfter", isoInstant(updatedAfterMillis))
         val json = executeJson(
             Request.Builder()
@@ -147,7 +145,6 @@ class ImmichApi {
         query: String,
         pageToken: String?,
         pageSize: Int,
-        assetType: String? = null,
         cancellationSignal: CancellationSignal? = null,
     ): Page<ImmichAsset> {
         val page = pageToken?.toIntOrNull()?.coerceAtLeast(1) ?: 1
@@ -157,7 +154,6 @@ class ImmichApi {
             .put("page", page)
             .put("size", size)
             .put("withExif", true)
-        if (assetType != null) body.put("type", assetType)
         val json = executeJson(
             Request.Builder()
                 .url(ImmichUrl.endpoint(config.apiBaseUrl, "search", "smart"))
@@ -169,53 +165,17 @@ class ImmichApi {
         return ImmichJson.parseAssetPage(json, page, size)
     }
 
-    /**
-     * Triggers a minimal smart-search request so Immich's machine-learning container loads its
-     * CLIP model into memory before the user submits their actual query.
-     */
-    fun warmSmartSearch(config: ImmichConfig) {
-        val body = JSONObject()
-            .put("query", "a")
-            .put("page", 1)
-            .put("size", 1)
-            .put("withExif", false)
-        executeJson(
-            Request.Builder()
-                .url(ImmichUrl.endpoint(config.apiBaseUrl, "search", "smart"))
-                .post(body.toString().jsonBody()),
-            config,
-            timeoutSeconds = SMART_SEARCH_TIMEOUT_SECONDS,
-        )
-    }
-
     fun albums(
         config: ImmichConfig,
         cancellationSignal: CancellationSignal? = null,
     ): List<ImmichAlbum> {
-        val ownedJson = executeJson(
+        val json = executeJson(
             Request.Builder().url(ImmichUrl.endpoint(config.apiBaseUrl, "albums")).get(),
             config,
             timeoutSeconds = METADATA_QUERY_TIMEOUT_SECONDS,
             cancellationSignal = cancellationSignal,
         )
-        val owned = ImmichJson.parseAlbums(ownedJson)
-        val sharedUrl = ImmichUrl.endpoint(config.apiBaseUrl, "albums").newBuilder()
-            .addQueryParameter("shared", "true")
-            .build()
-        val shared = runCatching {
-            val sharedJson = executeJson(
-                Request.Builder().url(sharedUrl).get(),
-                config,
-                timeoutSeconds = METADATA_QUERY_TIMEOUT_SECONDS,
-                cancellationSignal = cancellationSignal,
-            )
-            ImmichJson.parseAlbums(sharedJson)
-        }.onFailure { if (it is OperationCanceledException) throw it }.getOrDefault(emptyList())
-        if (shared.isEmpty()) return owned
-        return LinkedHashMap<String, ImmichAlbum>(owned.size + shared.size).apply {
-            owned.forEach { put(it.id, it) }
-            shared.forEach { putIfAbsent(it.id, it) }
-        }.values.sortedByDescending { it.updatedAtMillis }
+        return ImmichJson.parseAlbums(json)
     }
 
     fun people(

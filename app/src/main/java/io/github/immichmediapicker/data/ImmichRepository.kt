@@ -23,7 +23,6 @@ import java.util.concurrent.Executors
 import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicLong
 
 class ImmichRepository private constructor(context: Context) {
     private val appContext = context.applicationContext
@@ -38,14 +37,14 @@ class ImmichRepository private constructor(context: Context) {
             size > MAX_CACHED_ASSETS
     }
     private val pollLock = Any()
-    private val cacheLock = Any()
+    private val albumCacheLock = Any()
+    private val peopleCacheLock = Any()
     private val searchCacheLock = Any()
-    private val searchCache = object : LinkedHashMap<SearchKey, Timed<Page<ImmichAsset>>>(16, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<SearchKey, Timed<Page<ImmichAsset>>>): Boolean =
+    private val searchCache = object : LinkedHashMap<String, Timed<Page<ImmichAsset>>>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Timed<Page<ImmichAsset>>>): Boolean =
             size > MAX_CACHED_SEARCHES
     }
-    private val inFlightSearches = ConcurrentHashMap<SearchKey, CompletableFuture<Page<ImmichAsset>>>()
-    private val lastSmartSearchWarmupMillis = AtomicLong(0L)
+    private val inFlightSearches = ConcurrentHashMap<String, CompletableFuture<Page<ImmichAsset>>>()
     private val searchExecutor = Executors.newFixedThreadPool(MAX_CONCURRENT_SEARCHES) { runnable ->
         Thread(runnable, "immich-smart-search").apply { isDaemon = true }
     }
@@ -78,6 +77,11 @@ class ImmichRepository private constructor(context: Context) {
     )
 
     private val suggestionQueries = RemoteQueryGate(
+        retryDelayMillis = SEARCH_RETRY_DELAY_MS,
+        shouldBackOff = ::isReachabilityFailure,
+    )
+
+    private val peopleQueries = RemoteQueryGate(
         retryDelayMillis = SEARCH_RETRY_DELAY_MS,
         shouldBackOff = ::isReachabilityFailure,
     )
@@ -232,7 +236,6 @@ class ImmichRepository private constructor(context: Context) {
         albumId: String,
         pageSize: Int,
         pageToken: String?,
-        assetType: String? = null,
         cancellationSignal: CancellationSignal? = null,
     ): Page<ImmichAsset> {
         val page = remoteQueries.query {
@@ -241,7 +244,6 @@ class ImmichRepository private constructor(context: Context) {
                 pageToken = pageToken,
                 pageSize = pageSize,
                 albumId = albumId,
-                assetType = assetType,
                 cancellationSignal = cancellationSignal,
             )
         }
@@ -253,7 +255,6 @@ class ImmichRepository private constructor(context: Context) {
         personId: String,
         pageSize: Int,
         pageToken: String?,
-        assetType: String? = null,
         cancellationSignal: CancellationSignal? = null,
     ): Page<ImmichAsset> {
         val page = searchQueries.query {
@@ -262,7 +263,6 @@ class ImmichRepository private constructor(context: Context) {
                 pageToken = pageToken,
                 pageSize = pageSize,
                 personId = personId,
-                assetType = assetType,
                 timeoutSeconds = ImmichApi.SEARCH_METADATA_TIMEOUT_SECONDS,
                 cancellationSignal = cancellationSignal,
             )
@@ -284,12 +284,11 @@ class ImmichRepository private constructor(context: Context) {
      */
     fun search(
         query: String,
-        assetType: String? = null,
         cancellationSignal: CancellationSignal? = null,
     ): Page<ImmichAsset> {
         val trimmed = query.trim()
         if (trimmed.isEmpty()) return Page(emptyList(), null)
-        val key = SearchKey(trimmed.lowercase(Locale.ROOT), assetType)
+        val key = trimmed.lowercase(Locale.ROOT)
         cachedSearch(key)?.let { return it }
         cancellationSignal?.throwIfCanceled()
         val created = CompletableFuture<Page<ImmichAsset>>()
@@ -306,16 +305,13 @@ class ImmichRepository private constructor(context: Context) {
                                 query = trimmed,
                                 pageToken = null,
                                 pageSize = SEARCH_RESULT_LIMIT,
-                                assetType = assetType,
                                 cancellationSignal = null,
                             )
                         }
                         val capped = Page(page.items.take(SEARCH_RESULT_LIMIT), null)
                         remember(capped.items)
-                        val completedAt = System.currentTimeMillis()
-                        lastSmartSearchWarmupMillis.set(completedAt)
                         synchronized(searchCacheLock) {
-                            searchCache[key] = Timed(completedAt, capped)
+                            searchCache[key] = Timed(System.currentTimeMillis(), capped)
                         }
                         created.complete(capped)
                     } catch (error: Throwable) {
@@ -333,26 +329,8 @@ class ImmichRepository private constructor(context: Context) {
         return awaitFuture(future, cancellationSignal)
     }
 
-    /**
-     * Proactively warms Immich's CLIP model when the user opens the picker's search bar so the
-     * actual query is much more likely to finish within Android's ~3-5s search UI deadline.
-     */
-    fun warmSmartSearch() {
-        val config = credentials.load() ?: return
-        val now = System.currentTimeMillis()
-        val previous = lastSmartSearchWarmupMillis.get()
-        if (now - previous < SMART_SEARCH_WARMUP_INTERVAL_MS) return
-        if (!lastSmartSearchWarmupMillis.compareAndSet(previous, now)) return
-        runCatching {
-            searchExecutor.execute {
-                runCatching { api.warmSmartSearch(config) }
-                    .onFailure { lastSmartSearchWarmupMillis.compareAndSet(now, 0L) }
-            }
-        }.onFailure { lastSmartSearchWarmupMillis.compareAndSet(now, 0L) }
-    }
-
     fun albums(cancellationSignal: CancellationSignal? = null): List<ImmichAlbum> =
-        cached(albumCache) ?: synchronized(cacheLock) {
+        cached(albumCache) ?: synchronized(albumCacheLock) {
             cached(albumCache) ?: remoteQueries.query {
                 api.albums(requireConfig(), cancellationSignal)
             }.also {
@@ -361,8 +339,8 @@ class ImmichRepository private constructor(context: Context) {
         }
 
     fun people(cancellationSignal: CancellationSignal? = null): List<ImmichPerson> =
-        cached(peopleCache) ?: synchronized(cacheLock) {
-            cached(peopleCache) ?: remoteQueries.query {
+        cached(peopleCache) ?: synchronized(peopleCacheLock) {
+            cached(peopleCache) ?: peopleQueries.query {
                 api.people(requireConfig(), cancellationSignal)
             }.also {
                 peopleCache = Timed(System.currentTimeMillis(), it)
@@ -616,7 +594,7 @@ class ImmichRepository private constructor(context: Context) {
         ?.takeIf { System.currentTimeMillis() - it.createdAtMillis < METADATA_CACHE_TTL_MS }
         ?.value
 
-    private fun cachedSearch(key: SearchKey): Page<ImmichAsset>? = synchronized(searchCacheLock) {
+    private fun cachedSearch(key: String): Page<ImmichAsset>? = synchronized(searchCacheLock) {
         val entry = searchCache[key] ?: return null
         if (System.currentTimeMillis() - entry.createdAtMillis < SEARCH_CACHE_TTL_MS) {
             entry.value
@@ -772,6 +750,7 @@ class ImmichRepository private constructor(context: Context) {
         previewQueries.reset()
         searchQueries.reset()
         suggestionQueries.reset()
+        peopleQueries.reset()
     }
 
     private fun clearRuntimeCaches(clearFiles: Boolean) {
@@ -780,13 +759,8 @@ class ImmichRepository private constructor(context: Context) {
         inFlightSearches.clear()
         albumCache = null
         peopleCache = null
-        if (clearFiles) {
-            lastSmartSearchWarmupMillis.set(0L)
-            diskCache.clear()
-        }
+        if (clearFiles) diskCache.clear()
     }
-
-    private data class SearchKey(val query: String, val assetType: String?)
 
     private data class PollDeltaResult(
         val delta: SyncDelta,
@@ -817,7 +791,6 @@ class ImmichRepository private constructor(context: Context) {
         private const val MAX_CACHED_SEARCHES = 16
         private const val MAX_CONCURRENT_SEARCHES = 2
         private const val SEARCH_CACHE_TTL_MS = 60_000L
-        private const val SMART_SEARCH_WARMUP_INTERVAL_MS = 3L * 60L * 1_000L
 
         private const val DELTA_PROBE_PAGE_SIZE = 20
         private const val DELTA_TRASH_PAGE_SIZE = 500
