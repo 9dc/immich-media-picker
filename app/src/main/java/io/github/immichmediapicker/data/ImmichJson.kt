@@ -2,7 +2,9 @@ package io.github.immichmediapicker.data
 
 import org.json.JSONArray
 import org.json.JSONObject
-import java.time.Instant
+import java.time.LocalDateTime
+import java.time.OffsetDateTime
+import java.time.ZoneOffset
 import java.time.format.DateTimeParseException
 import kotlin.math.roundToLong
 
@@ -206,7 +208,6 @@ object ImmichJson {
             isFavorite = value.optBoolean("isFavorite", false),
             orientationDegrees = parseOrientation(exif?.optString("orientation").orEmpty()),
             originalFileName = value.nullableString("originalFileName"),
-            checksum = value.nullableString("checksum"),
             deviceAssetId = value.nullableString("deviceAssetId"),
         )
     }
@@ -250,11 +251,13 @@ object ImmichJson {
     }
 
     private fun parseInstant(raw: String): Long {
-        if (raw.isBlank()) return 0L
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return 0L
         return try {
-            Instant.parse(raw).toEpochMilli()
+            OffsetDateTime.parse(trimmed).toInstant().toEpochMilli()
         } catch (_: DateTimeParseException) {
-            runCatching { Instant.parse("${raw.substringBefore('+')}Z").toEpochMilli() }.getOrDefault(0L)
+            runCatching { LocalDateTime.parse(trimmed).toInstant(ZoneOffset.UTC).toEpochMilli() }
+                .getOrDefault(0L)
         }
     }
 

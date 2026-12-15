@@ -1,12 +1,16 @@
 package io.github.immichmediapicker.data
 
+import okhttp3.HttpUrl
+
 data class ImmichConfig(
     val serverUrl: String,
     val apiKey: String,
     val accountId: String,
     val accountName: String,
     val serverVersion: String,
-)
+) {
+    val apiBaseUrl: HttpUrl by lazy { ImmichUrl.endpoint(serverUrl) }
+}
 
 data class ConnectionInfo(
     val accountId: String,
@@ -25,7 +29,6 @@ data class ImmichAsset(
     val isFavorite: Boolean,
     val orientationDegrees: Int,
     val originalFileName: String?,
-    val checksum: String?,
     val deviceAssetId: String?,
 ) {
     val isVideo: Boolean get() = mimeType.startsWith("video/")

@@ -20,6 +20,7 @@ class LocalMediaIndex(context: Context) {
     private val appContext = context.applicationContext
     private val lock = Any()
     private val warmScheduled = AtomicBoolean(false)
+    private val stale = AtomicBoolean(false)
     private val warmExecutor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "immich-local-media-index").apply {
             isDaemon = true
@@ -53,11 +54,22 @@ class LocalMediaIndex(context: Context) {
         )
     }
 
-    fun hasFullAccess(): Boolean =
-        ContextCompat.checkSelfPermission(appContext, Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED &&
-            ContextCompat.checkSelfPermission(appContext, Manifest.permission.READ_MEDIA_VIDEO) == PackageManager.PERMISSION_GRANTED
+    fun hasFullAccess(): Boolean = hasImagePermission() && hasVideoPermission()
 
+    fun hasAnyMediaPermission(): Boolean = hasImagePermission() || hasVideoPermission()
+
+    /**
+     * Marks the index stale while keeping the previous snapshot available for ongoing cursor reads,
+     * then refreshes in the background so taking a photo never blanks local-first matching.
+     */
     fun invalidate() {
+        stale.set(true)
+        if (snapshot != null) warm()
+    }
+
+    /** Drops the snapshot immediately; used when media permissions themselves change. */
+    fun reset() {
+        stale.set(false)
         snapshot = null
     }
 
@@ -65,94 +77,76 @@ class LocalMediaIndex(context: Context) {
         if (!hasAnyMediaPermission() || !warmScheduled.compareAndSet(false, true)) return
         warmExecutor.execute {
             try {
-                currentSnapshot()
+                rebuildIfNeeded()
             } finally {
                 warmScheduled.set(false)
             }
         }
     }
 
-    fun find(asset: ImmichAsset): Uri? {
-        // Checked before the permission lookup: find() runs once per row of every media cursor, and
-        // the snapshot check is a plain field read while a permission check is not.
-        val index = readySnapshot() ?: run {
+    /**
+     * Captures the current snapshot and permissions once per cursor page so per-row lookups never
+     * repeat permission checks hundreds of times.
+     */
+    fun matcher(): Matcher {
+        val current = readySnapshot()
+        if (current == null) {
             warm()
-            return null
+            return Matcher(null, canReadImages = false, canReadVideos = false)
         }
-        if (!hasPermissionFor(asset)) return null
-        // Assets the Immich app uploaded from this phone carry the MediaStore row id they came
-        // from, which beats guessing from name and size. Ids are only unique per device, so a
-        // corroborating name or size keeps another phone's upload from matching by coincidence.
-        asset.deviceAssetId?.toLongOrNull()
-            ?.let { index.byMediaStoreId[it] }
-            ?.takeIf { it.corroborates(asset) }
-            ?.let { return it.uri }
-        val fileName = asset.originalFileName?.trim()?.takeIf(String::isNotEmpty) ?: return null
-        if (asset.sizeBytes > 1L) {
-            val exactMatches = index.exact[ExactKey(fileName.normalized(), asset.sizeBytes)].orEmpty()
-            if (exactMatches.size == 1) return exactMatches.single().uri
-            selectByDate(exactMatches, asset.dateTakenMillis)?.let { return it.uri }
-        }
-        val sameName = index.byName[fileName.normalized()].orEmpty()
-            .filter { it.mimeType.substringBefore('/') == asset.mimeType.substringBefore('/') }
-        return selectByDate(sameName, asset.dateTakenMillis)?.uri
+        return Matcher(
+            snapshot = current,
+            canReadImages = hasImagePermission(),
+            canReadVideos = hasVideoPermission(),
+        )
     }
 
-    private fun hasPermissionFor(asset: ImmichAsset): Boolean {
-        val permission = if (asset.isVideo) Manifest.permission.READ_MEDIA_VIDEO else Manifest.permission.READ_MEDIA_IMAGES
-        return ContextCompat.checkSelfPermission(appContext, permission) == PackageManager.PERMISSION_GRANTED
-    }
+    fun find(asset: ImmichAsset): Uri? = matcher().find(asset)
 
-    private fun hasAnyMediaPermission(): Boolean =
-        ContextCompat.checkSelfPermission(appContext, Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED ||
-            ContextCompat.checkSelfPermission(appContext, Manifest.permission.READ_MEDIA_VIDEO) == PackageManager.PERMISSION_GRANTED
+    private fun hasImagePermission(): Boolean =
+        ContextCompat.checkSelfPermission(appContext, Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED
 
-    private fun currentSnapshot(): Snapshot {
+    private fun hasVideoPermission(): Boolean =
+        ContextCompat.checkSelfPermission(appContext, Manifest.permission.READ_MEDIA_VIDEO) == PackageManager.PERMISSION_GRANTED
+
+    private fun rebuildIfNeeded(): Snapshot {
         val now = System.currentTimeMillis()
-        snapshot?.takeIf { now - it.createdAtMillis < CACHE_TTL_MS }?.let { return it }
-        synchronized(lock) {
+        val isStale = stale.getAndSet(false)
+        if (!isStale) {
             snapshot?.takeIf { now - it.createdAtMillis < CACHE_TTL_MS }?.let { return it }
+        }
+        synchronized(lock) {
+            if (!isStale) {
+                snapshot?.takeIf { now - it.createdAtMillis < CACHE_TTL_MS }?.let { return it }
+            }
             return buildSnapshot(now).also { snapshot = it }
         }
     }
 
     private fun readySnapshot(): Snapshot? {
         val current = snapshot ?: return null
-        if (System.currentTimeMillis() - current.createdAtMillis >= CACHE_TTL_MS) warm()
+        if (stale.get() || System.currentTimeMillis() - current.createdAtMillis >= CACHE_TTL_MS) {
+            warm()
+        }
         return current
     }
 
     private fun buildSnapshot(createdAtMillis: Long): Snapshot {
         val items = mutableListOf<LocalItem>()
-        if (ContextCompat.checkSelfPermission(appContext, Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED) {
-            queryCollection(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, items)
+        if (hasImagePermission()) {
+            queryCollection(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, isVideo = false, items)
         }
-        if (ContextCompat.checkSelfPermission(appContext, Manifest.permission.READ_MEDIA_VIDEO) == PackageManager.PERMISSION_GRANTED) {
-            queryCollection(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, items)
+        if (hasVideoPermission()) {
+            queryCollection(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, isVideo = true, items)
         }
-        return Snapshot(
-            createdAtMillis = createdAtMillis,
-            exact = items.groupBy { ExactKey(it.name.normalized(), it.sizeBytes) },
-            byName = items.groupBy { it.name.normalized() },
-            byMediaStoreId = items.associateBy { it.id },
-        )
+        return Snapshot.from(createdAtMillis, items)
     }
 
-    private fun LocalItem.corroborates(asset: ImmichAsset): Boolean {
-        val fileName = asset.originalFileName?.trim()?.takeIf(String::isNotEmpty)
-        if (fileName != null && name.normalized() == fileName.normalized()) return true
-        return asset.sizeBytes > 1L && sizeBytes == asset.sizeBytes
-    }
-
-    private fun selectByDate(candidates: List<LocalItem>, dateTakenMillis: Long): LocalItem? {
-        if (dateTakenMillis <= 0L) return null
-        val matches = candidates.filter {
-            it.dateTakenMillis > 0L && abs(it.dateTakenMillis - dateTakenMillis) <= DATE_TOLERANCE_MS
-        }
-        return matches.singleOrNull()
-    }
-
-    private fun queryCollection(collection: Uri, destination: MutableList<LocalItem>) {
+    private fun queryCollection(
+        collection: Uri,
+        isVideo: Boolean,
+        destination: MutableList<LocalItem>,
+    ) {
         val projection = arrayOf(
             MediaStore.MediaColumns._ID,
             MediaStore.MediaColumns.DISPLAY_NAME,
@@ -178,13 +172,14 @@ class LocalMediaIndex(context: Context) {
                     val size = cursor.getLong(sizeColumn)
                     if (size <= 0L) continue
                     val id = cursor.getLong(idColumn)
+                    val mimeType = cursor.getString(mimeColumn).orEmpty()
                     destination += LocalItem(
                         id = id,
-                        uri = ContentUris.withAppendedId(collection, id),
-                        name = name,
+                        isVideo = isVideo,
+                        normalizedName = name.lowercase(Locale.ROOT),
                         sizeBytes = size,
                         dateTakenMillis = cursor.getLong(dateColumn),
-                        mimeType = cursor.getString(mimeColumn).orEmpty(),
+                        mimeFamily = mimeType.substringBefore('/'),
                     )
                 }
             }
@@ -193,25 +188,94 @@ class LocalMediaIndex(context: Context) {
         }
     }
 
-    private fun String.normalized() = lowercase(Locale.ROOT)
+    class Matcher internal constructor(
+        private val snapshot: Snapshot?,
+        private val canReadImages: Boolean,
+        private val canReadVideos: Boolean,
+    ) {
+        fun find(asset: ImmichAsset): Uri? {
+            val index = snapshot ?: return null
+            if (asset.isVideo) {
+                if (!canReadVideos) return null
+            } else {
+                if (!canReadImages) return null
+            }
+            val match = index.match(asset) ?: return null
+            val collection = if (match.isVideo) {
+                MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+            } else {
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+            }
+            return ContentUris.withAppendedId(collection, match.id)
+        }
+    }
 
-    private data class ExactKey(val name: String, val size: Long)
+    internal data class ExactKey(val normalizedName: String, val size: Long)
 
-    private data class LocalItem(
+    internal data class LocalItem(
         val id: Long,
-        val uri: Uri,
-        val name: String,
+        val isVideo: Boolean,
+        val normalizedName: String,
         val sizeBytes: Long,
         val dateTakenMillis: Long,
-        val mimeType: String,
+        val mimeFamily: String,
     )
 
-    private data class Snapshot(
+    internal data class Snapshot(
         val createdAtMillis: Long,
         val exact: Map<ExactKey, List<LocalItem>>,
         val byName: Map<String, List<LocalItem>>,
         val byMediaStoreId: Map<Long, LocalItem>,
-    )
+    ) {
+        fun match(asset: ImmichAsset): LocalItem? {
+            val normalizedName = asset.originalFileName?.trim()
+                ?.takeIf(String::isNotEmpty)
+                ?.lowercase(Locale.ROOT)
+            // Assets the Immich app uploaded from this phone carry the MediaStore row id they came
+            // from, which beats guessing from name and size. Ids are only unique per device, so a
+            // corroborating name or size keeps another phone's upload from matching by coincidence.
+            asset.deviceAssetId?.toLongOrNull()
+                ?.let { byMediaStoreId[it] }
+                ?.takeIf { it.corroborates(asset, normalizedName) }
+                ?.let { return it }
+            if (normalizedName == null) return null
+            if (asset.sizeBytes > 1L) {
+                val exactMatches = exact[ExactKey(normalizedName, asset.sizeBytes)].orEmpty()
+                if (exactMatches.size == 1) return exactMatches[0]
+                selectByDate(exactMatches, asset.dateTakenMillis)?.let { return it }
+            }
+            val assetMimeFamily = asset.mimeType.substringBefore('/')
+            val sameName = byName[normalizedName].orEmpty()
+                .filter { it.mimeFamily == assetMimeFamily }
+            return selectByDate(sameName, asset.dateTakenMillis)
+        }
+
+        private fun LocalItem.corroborates(asset: ImmichAsset, normalizedFileName: String?): Boolean {
+            if (normalizedFileName != null && normalizedName == normalizedFileName) return true
+            return asset.sizeBytes > 1L && sizeBytes == asset.sizeBytes
+        }
+
+        private fun selectByDate(candidates: List<LocalItem>, dateTakenMillis: Long): LocalItem? {
+            if (dateTakenMillis <= 0L || candidates.isEmpty()) return null
+            var match: LocalItem? = null
+            for (candidate in candidates) {
+                if (candidate.dateTakenMillis > 0L && abs(candidate.dateTakenMillis - dateTakenMillis) <= DATE_TOLERANCE_MS) {
+                    if (match != null) return null
+                    match = candidate
+                }
+            }
+            return match
+        }
+
+        companion object {
+            fun from(createdAtMillis: Long, items: List<LocalItem>): Snapshot = Snapshot(
+                createdAtMillis = createdAtMillis,
+                exact = items.groupBy { ExactKey(it.normalizedName, it.sizeBytes) },
+                byName = items.groupBy { it.normalizedName },
+                byMediaStoreId = items.associateBy { it.id },
+            )
+        }
+    }
 
     private companion object {
         const val CACHE_TTL_MS = 30L * 60L * 1_000L

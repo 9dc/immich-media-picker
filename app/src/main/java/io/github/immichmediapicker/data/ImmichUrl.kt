@@ -29,7 +29,12 @@ object ImmichUrl {
     fun endpoint(serverUrl: String, vararg pathSegments: String): HttpUrl {
         val base = "${normalize(serverUrl)}/api/".toHttpUrlOrNull()
             ?: error("Invalid normalized Immich URL")
-        return base.newBuilder().apply {
+        return endpoint(base, *pathSegments)
+    }
+
+    fun endpoint(apiBaseUrl: HttpUrl, vararg pathSegments: String): HttpUrl {
+        if (pathSegments.isEmpty()) return apiBaseUrl
+        return apiBaseUrl.newBuilder().apply {
             pathSegments.forEach(::addPathSegment)
         }.build()
     }

@@ -66,11 +66,24 @@ class DeviceConfigUserService() : IActivationService.Stub() {
         } catch (error: Exception) {
             return CommandResult(-1, error.message.orEmpty(), false)
         }
+        val outputBuffer = StringBuilder()
+        val reader = Thread {
+            runCatching {
+                process.inputStream.bufferedReader().use { stream ->
+                    outputBuffer.append(stream.readText())
+                }
+            }
+        }.apply {
+            isDaemon = true
+            start()
+        }
         if (!process.waitFor(COMMAND_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
             process.destroyForcibly()
+            reader.join(500)
             return CommandResult(-1, "command timed out", false)
         }
-        val output = process.inputStream.bufferedReader().use { it.readText() }.trim()
+        reader.join(1_000)
+        val output = outputBuffer.toString().trim()
         val failedInOutput = listOf("error", "unknown command", "invalid command")
             .any { output.contains(it, ignoreCase = true) }
         return CommandResult(process.exitValue(), output, process.exitValue() == 0 && !failedInOutput)

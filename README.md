@@ -89,7 +89,7 @@ Create a dedicated key rather than reusing an administrative key. These permissi
 - `person.read`
 - `user.read`
 
-For efficient change and deletion tracking, also grant `sync.stream` and `syncCheckpoint.update`. Without those optional permissions, the provider changes its collection generation every 15 minutes so Android performs a safe full refresh.
+For live change and deletion tracking, also grant `sync.stream` and `syncCheckpoint.update` if your Immich version allows sync endpoints for API keys. When Immich refuses the sync stream for API-key auth, the provider polls for new, changed, and trashed assets instead and performs a periodic full rebuild weekly.
 
 The app never embeds a key in source or BuildConfig, never logs it, and excludes credentials and cache files from Android backup/device transfer. HTTPS is strongly recommended. Cleartext and user-installed certificate authorities are permitted to support LAN-only and private-PKI Immich deployments; the setup screen warns for HTTP URLs.
 

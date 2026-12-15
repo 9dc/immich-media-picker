@@ -1,8 +1,8 @@
 package io.github.immichmediapicker.data
 
-import android.content.Context
 import android.os.CancellationSignal
-import okhttp3.Cache
+import android.os.OperationCanceledException
+import io.github.immichmediapicker.BuildConfig
 import okhttp3.HttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -16,9 +16,8 @@ import java.time.Instant
 import java.time.format.DateTimeFormatter
 import java.util.concurrent.TimeUnit
 
-class ImmichApi(context: Context) {
+class ImmichApi {
     private val client = OkHttpClient.Builder()
-        .cache(Cache(File(context.applicationContext.cacheDir, "immich_http"), HTTP_CACHE_BYTES))
         .addNetworkInterceptor { chain ->
             val request = chain.request()
             val auth = request.tag(ImmichRequestAuth::class.java)
@@ -42,11 +41,11 @@ class ImmichApi(context: Context) {
         require(apiKey.isNotEmpty()) { "Enter an Immich API key" }
         val temporary = ImmichConfig(serverUrl, apiKey, "", "", "")
         val versionJson = executeJson(
-            Request.Builder().url(ImmichUrl.endpoint(serverUrl, "server", "version")).get(),
+            Request.Builder().url(ImmichUrl.endpoint(temporary.apiBaseUrl, "server", "version")).get(),
             temporary,
         )
         val userJson = executeJson(
-            Request.Builder().url(ImmichUrl.endpoint(serverUrl, "users", "me")).get(),
+            Request.Builder().url(ImmichUrl.endpoint(temporary.apiBaseUrl, "users", "me")).get(),
             temporary,
         )
         return serverUrl to ImmichJson.parseConnection(userJson, versionJson)
@@ -58,7 +57,10 @@ class ImmichApi(context: Context) {
         pageSize: Int,
         albumId: String? = null,
         personId: String? = null,
+        assetType: String? = null,
         updatedAfterMillis: Long? = null,
+        timeoutSeconds: Long = ASSET_QUERY_TIMEOUT_SECONDS,
+        cancellationSignal: CancellationSignal? = null,
     ): Page<ImmichAsset> {
         val page = pageToken?.toIntOrNull()?.coerceAtLeast(1) ?: 1
         val size = pageSize.coerceIn(1, 1_000)
@@ -69,24 +71,34 @@ class ImmichApi(context: Context) {
             .put("withExif", true)
         if (albumId != null) body.put("albumIds", JSONArray().put(albumId))
         if (personId != null) body.put("personIds", JSONArray().put(personId))
+        if (assetType != null) body.put("type", assetType)
         if (updatedAfterMillis != null) body.put("updatedAfter", isoInstant(updatedAfterMillis))
         val json = executeJson(
             Request.Builder()
-                .url(ImmichUrl.endpoint(config.serverUrl, "search", "metadata"))
+                .url(ImmichUrl.endpoint(config.apiBaseUrl, "search", "metadata"))
                 .post(body.toString().jsonBody()),
             config,
-            timeoutSeconds = ASSET_QUERY_TIMEOUT_SECONDS,
+            timeoutSeconds = timeoutSeconds,
+            cancellationSignal = cancellationSignal,
         )
         return ImmichJson.parseAssetPage(json, page, size)
     }
 
     /**
-     * Assets created or modified since [sinceMillis]. Immich blocks its sync stream for API-key
-     * auth, so this filter is how a key-authenticated client detects changes at all.
+     * Checks whether any assets were created or modified since [sinceMillis]. Returns the server's
+     * HTTP Date timestamp when available so the next checkpoint tracks server clock time rather
+     * than phone clock time.
      */
-    fun assetsChangedSince(config: ImmichConfig, sinceMillis: Long, pageSize: Int): Page<ImmichAsset> {
-        val json = deltaQuery(config, pageSize, null) { it.put("updatedAfter", isoInstant(sinceMillis)) }
-        return ImmichJson.parseAssetPage(json, 1, pageSize)
+    fun assetsChangedSince(
+        config: ImmichConfig,
+        sinceMillis: Long,
+        pageSize: Int,
+    ): DeltaAssetsProbe {
+        val response = deltaQuery(config, pageSize, null) { it.put("updatedAfter", isoInstant(sinceMillis)) }
+        return DeltaAssetsProbe(
+            page = ImmichJson.parseAssetPage(response.body, 1, pageSize),
+            serverTimeMillis = response.serverTimeMillis,
+        )
     }
 
     /**
@@ -100,10 +112,10 @@ class ImmichApi(context: Context) {
         pageToken: String?,
     ): Page<String> {
         val page = pageToken?.toIntOrNull()?.coerceAtLeast(1) ?: 1
-        val json = deltaQuery(config, pageSize, pageToken) {
+        val response = deltaQuery(config, pageSize, pageToken) {
             it.put("trashedAfter", isoInstant(sinceMillis)).put("withDeleted", true)
         }
-        return ImmichJson.parseAssetIdPage(json, page, pageSize)
+        return ImmichJson.parseAssetIdPage(response.body, page, pageSize)
     }
 
     private fun deltaQuery(
@@ -111,15 +123,16 @@ class ImmichApi(context: Context) {
         pageSize: Int,
         pageToken: String?,
         filter: (JSONObject) -> JSONObject,
-    ): String {
+    ): TextResponse {
         val page = pageToken?.toIntOrNull()?.coerceAtLeast(1) ?: 1
         val body = JSONObject()
             .put("page", page)
             .put("size", pageSize.coerceIn(1, 1_000))
             .put("order", "desc")
-        return executeJson(
+        return executeTextWithMetadata(
             Request.Builder()
-                .url(ImmichUrl.endpoint(config.serverUrl, "search", "metadata"))
+                .url(ImmichUrl.endpoint(config.apiBaseUrl, "search", "metadata"))
+                .header("Accept", "application/json")
                 .post(filter(body).toString().jsonBody()),
             config,
             timeoutSeconds = DELTA_QUERY_TIMEOUT_SECONDS,
@@ -134,6 +147,8 @@ class ImmichApi(context: Context) {
         query: String,
         pageToken: String?,
         pageSize: Int,
+        assetType: String? = null,
+        cancellationSignal: CancellationSignal? = null,
     ): Page<ImmichAsset> {
         val page = pageToken?.toIntOrNull()?.coerceAtLeast(1) ?: 1
         val size = pageSize.coerceIn(1, 1_000)
@@ -142,55 +157,111 @@ class ImmichApi(context: Context) {
             .put("page", page)
             .put("size", size)
             .put("withExif", true)
+        if (assetType != null) body.put("type", assetType)
         val json = executeJson(
             Request.Builder()
-                .url(ImmichUrl.endpoint(config.serverUrl, "search", "smart"))
+                .url(ImmichUrl.endpoint(config.apiBaseUrl, "search", "smart"))
                 .post(body.toString().jsonBody()),
             config,
             timeoutSeconds = SMART_SEARCH_TIMEOUT_SECONDS,
+            cancellationSignal = cancellationSignal,
         )
         return ImmichJson.parseAssetPage(json, page, size)
     }
 
-    fun albums(config: ImmichConfig): List<ImmichAlbum> {
-        val json = executeJson(
-            Request.Builder().url(ImmichUrl.endpoint(config.serverUrl, "albums")).get(),
+    /**
+     * Triggers a minimal smart-search request so Immich's machine-learning container loads its
+     * CLIP model into memory before the user submits their actual query.
+     */
+    fun warmSmartSearch(config: ImmichConfig) {
+        val body = JSONObject()
+            .put("query", "a")
+            .put("page", 1)
+            .put("size", 1)
+            .put("withExif", false)
+        executeJson(
+            Request.Builder()
+                .url(ImmichUrl.endpoint(config.apiBaseUrl, "search", "smart"))
+                .post(body.toString().jsonBody()),
             config,
-            timeoutSeconds = METADATA_QUERY_TIMEOUT_SECONDS,
+            timeoutSeconds = SMART_SEARCH_TIMEOUT_SECONDS,
         )
-        return ImmichJson.parseAlbums(json)
     }
 
-    fun people(config: ImmichConfig): List<ImmichPerson> {
-        val url = ImmichUrl.endpoint(config.serverUrl, "people").newBuilder()
+    fun albums(
+        config: ImmichConfig,
+        cancellationSignal: CancellationSignal? = null,
+    ): List<ImmichAlbum> {
+        val ownedJson = executeJson(
+            Request.Builder().url(ImmichUrl.endpoint(config.apiBaseUrl, "albums")).get(),
+            config,
+            timeoutSeconds = METADATA_QUERY_TIMEOUT_SECONDS,
+            cancellationSignal = cancellationSignal,
+        )
+        val owned = ImmichJson.parseAlbums(ownedJson)
+        val sharedUrl = ImmichUrl.endpoint(config.apiBaseUrl, "albums").newBuilder()
+            .addQueryParameter("shared", "true")
+            .build()
+        val shared = runCatching {
+            val sharedJson = executeJson(
+                Request.Builder().url(sharedUrl).get(),
+                config,
+                timeoutSeconds = METADATA_QUERY_TIMEOUT_SECONDS,
+                cancellationSignal = cancellationSignal,
+            )
+            ImmichJson.parseAlbums(sharedJson)
+        }.onFailure { if (it is OperationCanceledException) throw it }.getOrDefault(emptyList())
+        if (shared.isEmpty()) return owned
+        return LinkedHashMap<String, ImmichAlbum>(owned.size + shared.size).apply {
+            owned.forEach { put(it.id, it) }
+            shared.forEach { putIfAbsent(it.id, it) }
+        }.values.sortedByDescending { it.updatedAtMillis }
+    }
+
+    fun people(
+        config: ImmichConfig,
+        cancellationSignal: CancellationSignal? = null,
+    ): List<ImmichPerson> {
+        val url = ImmichUrl.endpoint(config.apiBaseUrl, "people").newBuilder()
             .addQueryParameter("page", "1")
-            .addQueryParameter("size", "1000")
+            .addQueryParameter("size", PEOPLE_PAGE_SIZE.toString())
             .build()
         val json = executeJson(
             Request.Builder().url(url).get(),
             config,
             timeoutSeconds = METADATA_QUERY_TIMEOUT_SECONDS,
+            cancellationSignal = cancellationSignal,
         )
         return ImmichJson.parsePeople(json)
     }
 
-    fun searchPeople(config: ImmichConfig, name: String): List<ImmichPerson> {
-        val url = ImmichUrl.endpoint(config.serverUrl, "search", "person").newBuilder()
+    fun searchPeople(
+        config: ImmichConfig,
+        name: String,
+        cancellationSignal: CancellationSignal? = null,
+    ): List<ImmichPerson> {
+        val url = ImmichUrl.endpoint(config.apiBaseUrl, "search", "person").newBuilder()
             .addQueryParameter("name", name)
             .build()
         val json = executeJson(
             Request.Builder().url(url).get(),
             config,
             timeoutSeconds = SUGGESTION_TIMEOUT_SECONDS,
+            cancellationSignal = cancellationSignal,
         )
         return ImmichJson.parsePeople(json)
     }
 
-    fun asset(config: ImmichConfig, assetId: String): ImmichAsset? {
+    fun asset(
+        config: ImmichConfig,
+        assetId: String,
+        cancellationSignal: CancellationSignal? = null,
+    ): ImmichAsset? {
         val json = executeJson(
-            Request.Builder().url(ImmichUrl.endpoint(config.serverUrl, "assets", assetId)).get(),
+            Request.Builder().url(ImmichUrl.endpoint(config.apiBaseUrl, "assets", assetId)).get(),
             config,
             timeoutSeconds = METADATA_QUERY_TIMEOUT_SECONDS,
+            cancellationSignal = cancellationSignal,
         )
         return ImmichJson.parseAsset(json)
     }
@@ -210,7 +281,7 @@ class ImmichApi(context: Context) {
         )
         val lines = executeText(
             Request.Builder()
-                .url(ImmichUrl.endpoint(config.serverUrl, "sync", "stream"))
+                .url(ImmichUrl.endpoint(config.apiBaseUrl, "sync", "stream"))
                 .post(body.toString().jsonBody()),
             config,
             timeoutSeconds = 8,
@@ -223,7 +294,7 @@ class ImmichApi(context: Context) {
             val body = JSONObject().put("acks", JSONArray(chunk))
             executeText(
                 Request.Builder()
-                    .url(ImmichUrl.endpoint(config.serverUrl, "sync", "ack"))
+                    .url(ImmichUrl.endpoint(config.apiBaseUrl, "sync", "ack"))
                     .post(body.toString().jsonBody()),
                 config,
             )
@@ -237,7 +308,22 @@ class ImmichApi(context: Context) {
         cancellationSignal: CancellationSignal?,
     ) {
         download(
-            Request.Builder().url(ImmichUrl.endpoint(config.serverUrl, "assets", assetId, "original")).get(),
+            Request.Builder().url(ImmichUrl.endpoint(config.apiBaseUrl, "assets", assetId, "original")).get(),
+            config,
+            destination,
+            cancellationSignal,
+            ORIGINAL_DOWNLOAD_TIMEOUT_SECONDS,
+        )
+    }
+
+    fun downloadVideoPlayback(
+        config: ImmichConfig,
+        assetId: String,
+        destination: File,
+        cancellationSignal: CancellationSignal?,
+    ) {
+        download(
+            Request.Builder().url(ImmichUrl.endpoint(config.apiBaseUrl, "assets", assetId, "video", "playback")).get(),
             config,
             destination,
             cancellationSignal,
@@ -252,7 +338,7 @@ class ImmichApi(context: Context) {
         destination: File,
         cancellationSignal: CancellationSignal?,
     ) {
-        val url = ImmichUrl.endpoint(config.serverUrl, "assets", assetId, "thumbnail").newBuilder()
+        val url = ImmichUrl.endpoint(config.apiBaseUrl, "assets", assetId, "thumbnail").newBuilder()
             .addQueryParameter("size", size)
             .build()
         download(
@@ -271,7 +357,7 @@ class ImmichApi(context: Context) {
         cancellationSignal: CancellationSignal?,
     ) {
         download(
-            Request.Builder().url(ImmichUrl.endpoint(config.serverUrl, "people", personId, "thumbnail")).get(),
+            Request.Builder().url(ImmichUrl.endpoint(config.apiBaseUrl, "people", personId, "thumbnail")).get(),
             config,
             destination,
             cancellationSignal,
@@ -283,28 +369,50 @@ class ImmichApi(context: Context) {
         request: Request.Builder,
         config: ImmichConfig,
         timeoutSeconds: Long? = null,
+        cancellationSignal: CancellationSignal? = null,
     ): String = executeText(
         request.header("Accept", "application/json"),
         config,
         timeoutSeconds,
+        cancellationSignal,
     )
 
     private fun executeText(
         request: Request.Builder,
         config: ImmichConfig,
         timeoutSeconds: Long? = null,
-    ): String {
+        cancellationSignal: CancellationSignal? = null,
+    ): String = executeTextWithMetadata(request, config, timeoutSeconds, cancellationSignal).body
+
+    private fun executeTextWithMetadata(
+        request: Request.Builder,
+        config: ImmichConfig,
+        timeoutSeconds: Long? = null,
+        cancellationSignal: CancellationSignal? = null,
+    ): TextResponse {
+        cancellationSignal?.throwIfCanceled()
         val call = client.newCall(authenticated(request, config).build())
         if (timeoutSeconds != null) call.timeout().timeout(timeoutSeconds, TimeUnit.SECONDS)
-        call.execute().use { response ->
-            val body = response.body?.string().orEmpty()
-            if (!response.isSuccessful) {
-                throw ImmichApiException(
-                    response.code,
-                    ImmichJson.parseError(body, "Immich returned HTTP ${response.code}"),
-                )
+        cancellationSignal?.setOnCancelListener(call::cancel)
+        try {
+            call.execute().use { response ->
+                val body = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    throw ImmichApiException(
+                        response.code,
+                        ImmichJson.parseError(body, "Immich returned HTTP ${response.code}"),
+                    )
+                }
+                val serverTimeMillis = response.headers.getDate("Date")?.time
+                return TextResponse(body, serverTimeMillis)
             }
-            return body
+        } catch (error: IOException) {
+            if (cancellationSignal?.isCanceled == true || call.isCanceled()) {
+                throw OperationCanceledException()
+            }
+            throw error
+        } finally {
+            cancellationSignal?.setOnCancelListener(null)
         }
     }
 
@@ -331,8 +439,8 @@ class ImmichApi(context: Context) {
                 val body = response.body ?: throw IOException("Immich returned an empty media response")
                 destination.parentFile?.mkdirs()
                 body.byteStream().use { input ->
-                    destination.outputStream().buffered().use { output ->
-                        val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+                    destination.outputStream().buffered(DOWNLOAD_BUFFER_BYTES).use { output ->
+                        val buffer = ByteArray(DOWNLOAD_BUFFER_BYTES)
                         while (true) {
                             cancellationSignal?.throwIfCanceled()
                             val read = input.read(buffer)
@@ -342,6 +450,11 @@ class ImmichApi(context: Context) {
                     }
                 }
             }
+        } catch (error: IOException) {
+            if (cancellationSignal?.isCanceled == true || call.isCanceled()) {
+                throw OperationCanceledException()
+            }
+            throw error
         } finally {
             cancellationSignal?.setOnCancelListener(null)
         }
@@ -350,37 +463,50 @@ class ImmichApi(context: Context) {
     private fun authenticated(request: Request.Builder, config: ImmichConfig): Request.Builder = request
         .tag(
             ImmichRequestAuth::class.java,
-            ImmichRequestAuth(ImmichUrl.endpoint(config.serverUrl), config.apiKey),
+            ImmichRequestAuth(config.apiBaseUrl, config.apiKey),
         )
-        .header("User-Agent", "ImmichMediaPicker/0.1 Android")
+        .header("User-Agent", USER_AGENT)
 
     private fun HttpUrl.hasSameOrigin(other: HttpUrl): Boolean =
         scheme == other.scheme && host == other.host && port == other.port
 
     private fun String.jsonBody() = toRequestBody(JSON_MEDIA_TYPE)
 
-    private companion object {
-        val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
-        const val HTTP_CACHE_BYTES = 128L * 1024L * 1024L
-        const val METADATA_QUERY_TIMEOUT_SECONDS = 4L
-        const val ASSET_QUERY_TIMEOUT_SECONDS = METADATA_QUERY_TIMEOUT_SECONDS
+    data class DeltaAssetsProbe(
+        val page: Page<ImmichAsset>,
+        val serverTimeMillis: Long?,
+    )
+
+    private data class TextResponse(
+        val body: String,
+        val serverTimeMillis: Long?,
+    )
+
+    companion object {
+        const val PEOPLE_PAGE_SIZE = 1_000
+        const val SEARCH_METADATA_TIMEOUT_SECONDS = 10L
+        private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+        private val USER_AGENT = "ImmichMediaPicker/${BuildConfig.VERSION_NAME} Android"
+        private const val DOWNLOAD_BUFFER_BYTES = 64 * 1024
+        private const val METADATA_QUERY_TIMEOUT_SECONDS = 4L
+        private const val ASSET_QUERY_TIMEOUT_SECONDS = METADATA_QUERY_TIMEOUT_SECONDS
 
         // Smart search runs CLIP on the server and is routinely slow, especially the first query
         // after the model is loaded. A tight timeout here just turns a working search into an
         // empty result, which the picker cannot tell apart from "no matches".
-        const val SMART_SEARCH_TIMEOUT_SECONDS = 20L
+        private const val SMART_SEARCH_TIMEOUT_SECONDS = 20L
 
         // Suggestions fire per keystroke, so they must stay short.
-        const val SUGGESTION_TIMEOUT_SECONDS = 3L
+        private const val SUGGESTION_TIMEOUT_SECONDS = 3L
 
         // Change polling runs on a background executor, not a binder thread, so it can wait longer
         // than the queries the picker blocks on.
-        const val DELTA_QUERY_TIMEOUT_SECONDS = 8L
+        private const val DELTA_QUERY_TIMEOUT_SECONDS = 8L
 
         // Thumbnails are requested a screenful at a time and each request occupies a binder
         // thread, so they must give up long before the 60s default call timeout.
-        const val PREVIEW_DOWNLOAD_TIMEOUT_SECONDS = 15L
-        const val ORIGINAL_DOWNLOAD_TIMEOUT_SECONDS = 120L
+        private const val PREVIEW_DOWNLOAD_TIMEOUT_SECONDS = 15L
+        private const val ORIGINAL_DOWNLOAD_TIMEOUT_SECONDS = 120L
     }
 
     private data class ImmichRequestAuth(val origin: HttpUrl, val apiKey: String)

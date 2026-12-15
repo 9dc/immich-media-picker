@@ -6,6 +6,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.time.Instant
+import java.time.OffsetDateTime
 
 class ImmichJsonTest {
     @Test
@@ -150,5 +151,23 @@ class ImmichJsonTest {
         assertEquals("3.1.0", current.serverVersion)
         assertEquals("user-2", legacy.accountId)
         assertEquals("2.7.5", legacy.serverVersion)
+    }
+
+    @Test
+    fun `parses timestamps with positive negative and missing timezone offsets`() {
+        val json = """
+            {"assets":{"items":[
+              {"id":"plus","type":"IMAGE","fileCreatedAt":"2026-08-01T14:30:00+02:00"},
+              {"id":"minus","type":"IMAGE","fileCreatedAt":"2026-08-01T08:30:00-04:00"},
+              {"id":"naive","type":"IMAGE","fileCreatedAt":"2026-08-01T12:30:00"}
+            ],"nextPage":null}}
+        """.trimIndent()
+
+        val items = ImmichJson.parseAssetPage(json, 1, 10).items.associateBy { it.id }
+        val expectedUtcMillis = OffsetDateTime.parse("2026-08-01T12:30:00Z").toInstant().toEpochMilli()
+
+        assertEquals(expectedUtcMillis, items.getValue("plus").dateTakenMillis)
+        assertEquals(expectedUtcMillis, items.getValue("minus").dateTakenMillis)
+        assertEquals(expectedUtcMillis, items.getValue("naive").dateTakenMillis)
     }
 }

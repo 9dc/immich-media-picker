@@ -69,10 +69,11 @@ class CredentialStore(context: Context) {
         val encrypted = preferences.getString(KEY_API_KEY_CIPHER, null) ?: return null
         val iv = preferences.getString(KEY_API_KEY_IV, null) ?: return null
         return runCatching {
+            val key = existingKey() ?: return@runCatching null
             val cipher = Cipher.getInstance(TRANSFORMATION)
             cipher.init(
                 Cipher.DECRYPT_MODE,
-                getOrCreateKey(),
+                key,
                 GCMParameterSpec(128, Base64.decode(iv, Base64.NO_WRAP)),
             )
             val apiKey = cipher.doFinal(Base64.decode(encrypted, Base64.NO_WRAP)).toString(Charsets.UTF_8)
@@ -86,9 +87,13 @@ class CredentialStore(context: Context) {
         preferences.edit { clear() }
     }
 
-    private fun getOrCreateKey(): SecretKey {
+    private fun existingKey(): SecretKey? {
         val keyStore = KeyStore.getInstance(ANDROID_KEY_STORE).apply { load(null) }
-        (keyStore.getKey(KEY_ALIAS, null) as? SecretKey)?.let { return it }
+        return keyStore.getKey(KEY_ALIAS, null) as? SecretKey
+    }
+
+    private fun getOrCreateKey(): SecretKey {
+        existingKey()?.let { return it }
         return KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEY_STORE).run {
             init(
                 KeyGenParameterSpec.Builder(

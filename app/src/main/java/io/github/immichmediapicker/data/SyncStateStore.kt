@@ -21,10 +21,6 @@ class SyncStateStore(context: Context) {
         get() = preferences.getBoolean(KEY_SYNC_UNAVAILABLE, false)
         set(value) { preferences.edit { putBoolean(KEY_SYNC_UNAVAILABLE, value) } }
 
-    var lastFallbackRefreshMillis: Long
-        get() = preferences.getLong(KEY_LAST_FALLBACK_REFRESH, 0L)
-        set(value) { preferences.edit { putLong(KEY_LAST_FALLBACK_REFRESH, value) } }
-
     var lastCollectionResetMillis: Long
         get() = preferences.getLong(KEY_LAST_COLLECTION_RESET, 0L)
         set(value) { preferences.edit { putLong(KEY_LAST_COLLECTION_RESET, value) } }
@@ -37,6 +33,14 @@ class SyncStateStore(context: Context) {
     var deltaCheckpointMillis: Long
         get() = preferences.getLong(KEY_DELTA_CHECKPOINT, 0L)
         set(value) { preferences.edit { putLong(KEY_DELTA_CHECKPOINT, value) } }
+
+    @Synchronized
+    fun markSyncStreamRecovered() {
+        preferences.edit {
+            putBoolean(KEY_SYNC_UNAVAILABLE, false)
+            putLong(KEY_SYNC_STREAM_RETRY_AT, 0L)
+        }
+    }
 
     @Synchronized
     fun reset() {
@@ -53,8 +57,13 @@ class SyncStateStore(context: Context) {
      * after it belongs to a later generation. See [generationBaseline].
      */
     @Synchronized
-    fun record(delta: SyncDelta, observedThroughMillis: Long): Long {
-        if (delta.eventCount == 0) return generation
+    fun record(delta: SyncDelta, observedThroughMillis: Long, nextCheckpointMillis: Long? = null): Long {
+        if (delta.eventCount == 0) {
+            if (nextCheckpointMillis != null) {
+                preferences.edit { putLong(KEY_DELTA_CHECKPOINT, nextCheckpointMillis) }
+            }
+            return generation
+        }
         val next = generation + 1L
         val deletions = readDeletions()
         delta.deletedAssetIds.forEach { deletions[it] = next }
@@ -68,6 +77,9 @@ class SyncStateStore(context: Context) {
             putLong(KEY_GENERATION, next)
             putString(KEY_DELETIONS, JSONObject(deletions as Map<*, *>).toString())
             putString(KEY_BASELINES, baselinesJson(baselines))
+            if (nextCheckpointMillis != null) {
+                putLong(KEY_DELTA_CHECKPOINT, nextCheckpointMillis)
+            }
         }
         return next
     }
@@ -83,21 +95,28 @@ class SyncStateStore(context: Context) {
     fun deletedSince(previousGeneration: Long): List<String> =
         readDeletions().filterValues { it > previousGeneration }.keys.toList()
 
-    /**
-     * Advances the generation without touching the collection id, which asks MediaProvider for an
-     * incremental sync. Rows are refreshed in place instead of being dropped and rebuilt.
-     */
     @Synchronized
-    fun bumpGeneration(): Long {
-        val next = generation + 1L
-        preferences.edit { putLong(KEY_GENERATION, next) }
+    fun enableFallback(nowMillis: Long, retryAtMillis: Long): Long {
+        val next = collectionEpoch + 1L
+        preferences.edit {
+            putBoolean(KEY_SYNC_UNAVAILABLE, true)
+            putLong(KEY_SYNC_STREAM_RETRY_AT, retryAtMillis)
+            putLong(KEY_LAST_COLLECTION_RESET, nowMillis)
+            putLong(KEY_DELTA_CHECKPOINT, nowMillis)
+            putLong(KEY_COLLECTION_EPOCH, next)
+            putLong(KEY_GENERATION, 1L)
+            remove(KEY_DELETIONS)
+            putString(KEY_BASELINES, baselinesJson(mapOf(1L to nowMillis)))
+        }
         return next
     }
 
     @Synchronized
-    fun bumpCollectionEpoch(nowMillis: Long): Long {
+    fun resetCollection(nowMillis: Long): Long {
         val next = collectionEpoch + 1L
         preferences.edit {
+            putLong(KEY_LAST_COLLECTION_RESET, nowMillis)
+            putLong(KEY_DELTA_CHECKPOINT, nowMillis)
             putLong(KEY_COLLECTION_EPOCH, next)
             putLong(KEY_GENERATION, 1L)
             remove(KEY_DELETIONS)
@@ -137,7 +156,6 @@ class SyncStateStore(context: Context) {
         const val KEY_COLLECTION_EPOCH = "collection_epoch"
         const val KEY_LAST_POLL = "last_poll"
         const val KEY_SYNC_UNAVAILABLE = "sync_unavailable"
-        const val KEY_LAST_FALLBACK_REFRESH = "last_fallback_refresh"
         const val KEY_LAST_COLLECTION_RESET = "last_collection_reset"
         const val KEY_SYNC_STREAM_RETRY_AT = "sync_stream_retry_at"
         const val KEY_DELTA_CHECKPOINT = "delta_checkpoint"

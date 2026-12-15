@@ -15,10 +15,14 @@ import android.text.format.DateUtils
 import android.text.format.Formatter
 import android.view.View
 import android.widget.Toast
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
-import androidx.core.widget.doAfterTextChanged
 import androidx.core.net.toUri
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.updatePadding
+import androidx.core.widget.doAfterTextChanged
 import androidx.lifecycle.lifecycleScope
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import io.github.immichmediapicker.BuildConfig
@@ -53,49 +57,61 @@ class SetupActivity : AppCompatActivity() {
     }
 
     private val shizukuBinderReceivedListener = Shizuku.OnBinderReceivedListener {
-        updateShizukuUi()
+        runOnUiThread {
+            if (!isDestroyed) updateShizukuUi()
+        }
     }
     private val shizukuBinderDeadListener = Shizuku.OnBinderDeadListener {
-        if (shizukuActivationRunning) {
-            finishShizukuActivation(
-                Result.failure(IllegalStateException(getString(R.string.shizuku_service_disconnected))),
-            )
-        } else {
-            updateShizukuUi()
+        runOnUiThread {
+            if (isDestroyed) return@runOnUiThread
+            if (shizukuActivationRunning) {
+                finishShizukuActivation(
+                    Result.failure(IllegalStateException(getString(R.string.shizuku_service_disconnected))),
+                )
+            } else {
+                updateShizukuUi()
+            }
         }
     }
     private val shizukuPermissionListener = Shizuku.OnRequestPermissionResultListener { requestCode, result ->
         if (requestCode != SHIZUKU_PERMISSION_REQUEST) return@OnRequestPermissionResultListener
-        if (result == PackageManager.PERMISSION_GRANTED) {
-            activateWithShizuku()
-        } else {
-            updateShizukuUi()
-            binding.shizukuStatus.setText(R.string.shizuku_permission_denied)
+        runOnUiThread {
+            if (isDestroyed) return@runOnUiThread
+            if (result == PackageManager.PERMISSION_GRANTED) {
+                activateWithShizuku()
+            } else {
+                updateShizukuUi()
+                binding.shizukuStatus.setText(R.string.shizuku_permission_denied)
+            }
         }
     }
 
     private val shizukuServiceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName, service: IBinder) {
-            if (!shizukuActivationRunning || shizukuServiceConnected) return
-            shizukuServiceConnected = true
-            if (!service.pingBinder()) {
-                finishShizukuActivation(Result.failure(IllegalStateException("Invalid service binder")))
-                return
-            }
-            val activationService = IActivationService.Stub.asInterface(service)
-            lifecycleScope.launch {
-                val result = runCatching {
-                    withContext(Dispatchers.IO) { activationService.activate() }
+            runOnUiThread {
+                if (isDestroyed || !shizukuActivationRunning || shizukuServiceConnected) return@runOnUiThread
+                shizukuServiceConnected = true
+                if (!service.pingBinder()) {
+                    finishShizukuActivation(Result.failure(IllegalStateException("Invalid service binder")))
+                    return@runOnUiThread
                 }
-                finishShizukuActivation(result)
+                val activationService = IActivationService.Stub.asInterface(service)
+                lifecycleScope.launch {
+                    val result = runCatching {
+                        withContext(Dispatchers.IO) { activationService.activate() }
+                    }
+                    finishShizukuActivation(result)
+                }
             }
         }
 
         override fun onServiceDisconnected(name: ComponentName) {
-            if (shizukuActivationRunning) {
-                finishShizukuActivation(
-                    Result.failure(IllegalStateException(getString(R.string.shizuku_service_disconnected))),
-                )
+            runOnUiThread {
+                if (!isDestroyed && shizukuActivationRunning) {
+                    finishShizukuActivation(
+                        Result.failure(IllegalStateException(getString(R.string.shizuku_service_disconnected))),
+                    )
+                }
             }
         }
     }
@@ -111,13 +127,16 @@ class SetupActivity : AppCompatActivity() {
     private val pickerTest = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         binding = ActivitySetupBinding.inflate(layoutInflater)
         setContentView(binding.root)
+        applySystemBarInsets()
 
         binding.adbCommands.text = ActivationCommands.enable(BuildConfig.APPLICATION_ID)
         binding.serverUrl.doAfterTextChanged { value ->
-            binding.httpWarning.visibility = if (value?.trim()?.startsWith("http://") == true) View.VISIBLE else View.GONE
+            binding.httpWarning.visibility =
+                if (value?.trim()?.startsWith("http://", ignoreCase = true) == true) View.VISIBLE else View.GONE
             binding.serverLayout.error = null
         }
         binding.apiKey.doAfterTextChanged { binding.apiKeyLayout.error = null }
@@ -141,11 +160,12 @@ class SetupActivity : AppCompatActivity() {
         Shizuku.addBinderDeadListener(shizukuBinderDeadListener)
         Shizuku.addRequestPermissionResultListener(shizukuPermissionListener)
 
-        updateConnectionUi(repository.connection())
-        updateMediaPermissionUi()
-        updateActivationUi()
-        updateShizukuUi()
-        updateCacheUi()
+        binding.refreshButton.isEnabled = false
+        binding.testPickerButton.isEnabled = false
+        lifecycleScope.launch {
+            val config = withContext(Dispatchers.IO) { repository.connection() }
+            updateConnectionUi(config)
+        }
     }
 
     override fun onResume() {
@@ -175,6 +195,26 @@ class SetupActivity : AppCompatActivity() {
         super.onDestroy()
     }
 
+    private fun applySystemBarInsets() {
+        val container = binding.contentContainer
+        val baseLeft = container.paddingLeft
+        val baseTop = container.paddingTop
+        val baseRight = container.paddingRight
+        val baseBottom = container.paddingBottom
+        ViewCompat.setOnApplyWindowInsetsListener(binding.root) { _, insets ->
+            val bars = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout(),
+            )
+            container.updatePadding(
+                left = baseLeft + bars.left,
+                top = baseTop + bars.top,
+                right = baseRight + bars.right,
+                bottom = baseBottom + bars.bottom,
+            )
+            insets
+        }
+    }
+
     private fun connect() {
         val serverUrl = binding.serverUrl.text?.toString().orEmpty().trim()
         val apiKey = binding.apiKey.text?.toString().orEmpty().trim()
@@ -192,7 +232,11 @@ class SetupActivity : AppCompatActivity() {
         setConnecting(true)
         lifecycleScope.launch {
             val result = runCatching {
-                withContext(Dispatchers.IO) { repository.connect(serverUrl, apiKey) }
+                withContext(Dispatchers.IO) {
+                    repository.connect(serverUrl, apiKey).also {
+                        repository.notifyPickerOfChanges()
+                    }
+                }
             }
             setConnecting(false)
             result.onSuccess { config ->
@@ -200,7 +244,6 @@ class SetupActivity : AppCompatActivity() {
                 updateConnectionUi(config)
                 updateCacheUi()
                 updateSyncUi()
-                notifyProviderChanged()
             }.onFailure { error ->
                 binding.connectionStatus.text = getString(
                     R.string.connection_failed,
@@ -217,12 +260,15 @@ class SetupActivity : AppCompatActivity() {
             .setNegativeButton(android.R.string.cancel, null)
             .setPositiveButton(R.string.disconnect) { _, _ ->
                 lifecycleScope.launch {
-                    withContext(Dispatchers.IO) { repository.disconnect() }
+                    withContext(Dispatchers.IO) {
+                        repository.disconnect()
+                        repository.notifyPickerOfChanges()
+                    }
                     binding.serverUrl.text?.clear()
                     binding.apiKey.text?.clear()
                     updateConnectionUi(null)
                     updateCacheUi()
-                    notifyProviderChanged()
+                    updateSyncUi()
                 }
             }
             .show()
@@ -265,20 +311,23 @@ class SetupActivity : AppCompatActivity() {
     }
 
     private fun updateActivationUi() {
-        val authority = "${BuildConfig.APPLICATION_ID}.cloudmedia"
-        val supported = runCatching {
-            MediaStore.isSupportedCloudMediaProviderAuthority(contentResolver, authority)
-        }.getOrDefault(false)
-        val current = supported && runCatching {
-            MediaStore.isCurrentCloudMediaProviderAuthority(contentResolver, authority)
-        }.getOrDefault(false)
-        binding.activationStatus.setText(
-            when {
-                current -> R.string.activation_status_active
-                supported -> R.string.activation_status_select
-                else -> R.string.activation_status_inactive
-            },
-        )
+        lifecycleScope.launch {
+            val authority = "${BuildConfig.APPLICATION_ID}.cloudmedia"
+            val statusRes = withContext(Dispatchers.IO) {
+                val supported = runCatching {
+                    MediaStore.isSupportedCloudMediaProviderAuthority(contentResolver, authority)
+                }.getOrDefault(false)
+                val current = supported && runCatching {
+                    MediaStore.isCurrentCloudMediaProviderAuthority(contentResolver, authority)
+                }.getOrDefault(false)
+                when {
+                    current -> R.string.activation_status_active
+                    supported -> R.string.activation_status_select
+                    else -> R.string.activation_status_inactive
+                }
+            }
+            binding.activationStatus.setText(statusRes)
+        }
     }
 
     private fun openPickerSettings() {
@@ -472,21 +521,21 @@ class SetupActivity : AppCompatActivity() {
     }
 
     private fun openSystemPicker() {
-        val intent = Intent(MediaStore.ACTION_PICK_IMAGES).apply { type = "image/*" }
+        val intent = Intent(MediaStore.ACTION_PICK_IMAGES)
         runCatching { pickerTest.launch(intent) }.onFailure {
             Toast.makeText(this, R.string.picker_unavailable, Toast.LENGTH_LONG).show()
         }
     }
 
     private fun forceRefresh() {
-        repository.forceFullRefresh()
-        notifyProviderChanged()
-        updateSyncUi()
-        Toast.makeText(this, R.string.refresh_requested, Toast.LENGTH_SHORT).show()
-    }
-
-    private fun notifyProviderChanged() {
-        repository.notifyPickerOfChanges()
+        lifecycleScope.launch {
+            withContext(Dispatchers.IO) {
+                repository.forceFullRefresh()
+                repository.notifyPickerOfChanges()
+            }
+            updateSyncUi()
+            Toast.makeText(this@SetupActivity, R.string.refresh_requested, Toast.LENGTH_SHORT).show()
+        }
     }
 
     companion object {
