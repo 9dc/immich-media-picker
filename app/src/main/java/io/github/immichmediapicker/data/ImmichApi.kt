@@ -367,7 +367,7 @@ class ImmichApi {
                 return TextResponse(body, serverTimeMillis)
             }
         } catch (error: IOException) {
-            if (cancellationSignal?.isCanceled == true || call.isCanceled()) {
+            if (cancellationSignal?.isCanceled == true) {
                 throw OperationCanceledException()
             }
             throw error
@@ -411,7 +411,7 @@ class ImmichApi {
                 }
             }
         } catch (error: IOException) {
-            if (cancellationSignal?.isCanceled == true || call.isCanceled()) {
+            if (cancellationSignal?.isCanceled == true) {
                 throw OperationCanceledException()
             }
             throw error

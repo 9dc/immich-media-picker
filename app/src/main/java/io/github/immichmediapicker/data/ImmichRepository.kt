@@ -15,11 +15,6 @@ import java.io.FileNotFoundException
 import java.io.IOException
 import java.security.MessageDigest
 import java.util.HexFormat
-import java.util.Locale
-import java.util.concurrent.CompletableFuture
-import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.ExecutionException
-import java.util.concurrent.Executors
 import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -39,15 +34,6 @@ class ImmichRepository private constructor(context: Context) {
     private val pollLock = Any()
     private val albumCacheLock = Any()
     private val peopleCacheLock = Any()
-    private val searchCacheLock = Any()
-    private val searchCache = object : LinkedHashMap<String, Timed<Page<ImmichAsset>>>(16, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Timed<Page<ImmichAsset>>>): Boolean =
-            size > MAX_CACHED_SEARCHES
-    }
-    private val inFlightSearches = ConcurrentHashMap<String, CompletableFuture<Page<ImmichAsset>>>()
-    private val searchExecutor = Executors.newFixedThreadPool(MAX_CONCURRENT_SEARCHES) { runnable ->
-        Thread(runnable, "immich-smart-search").apply { isDaemon = true }
-    }
     private val remoteQueries = RemoteQueryGate(
         retryDelayMillis = REMOTE_QUERY_RETRY_DELAY_MS,
         shouldBackOff = ::isReachabilityFailure,
@@ -77,6 +63,16 @@ class ImmichRepository private constructor(context: Context) {
     )
 
     private val suggestionQueries = RemoteQueryGate(
+        retryDelayMillis = SEARCH_RETRY_DELAY_MS,
+        shouldBackOff = ::isReachabilityFailure,
+    )
+
+    private val albumQueries = RemoteQueryGate(
+        retryDelayMillis = SEARCH_RETRY_DELAY_MS,
+        shouldBackOff = ::isReachabilityFailure,
+    )
+
+    private val personAssetQueries = RemoteQueryGate(
         retryDelayMillis = SEARCH_RETRY_DELAY_MS,
         shouldBackOff = ::isReachabilityFailure,
     )
@@ -238,7 +234,7 @@ class ImmichRepository private constructor(context: Context) {
         pageToken: String?,
         cancellationSignal: CancellationSignal? = null,
     ): Page<ImmichAsset> {
-        val page = remoteQueries.query {
+        val page = albumQueries.query {
             api.assets(
                 config = requireConfig(),
                 pageToken = pageToken,
@@ -257,7 +253,7 @@ class ImmichRepository private constructor(context: Context) {
         pageToken: String?,
         cancellationSignal: CancellationSignal? = null,
     ): Page<ImmichAsset> {
-        val page = searchQueries.query {
+        val page = personAssetQueries.query {
             api.assets(
                 config = requireConfig(),
                 pageToken = pageToken,
@@ -276,62 +272,20 @@ class ImmichRepository private constructor(context: Context) {
      * so that ranking never survives to the grid. A long tail of weak matches therefore does not
      * appear at the bottom, it gets scattered through the results. Returning only the strongest
      * matches is what keeps them out, and paging would defeat the cap, so there is no next page.
-     *
-     * Android's Photo Picker abandons slow searches after a few seconds (often before Immich's
-     * CLIP model finishes a cold start). Running the network request on [searchExecutor] without
-     * cancelling Immich on a picker timeout lets the server finish and populate [searchCache], so
-     * an immediate retry or duplicate query resolves in milliseconds without blocking binder threads.
      */
-    fun search(
-        query: String,
-        cancellationSignal: CancellationSignal? = null,
-    ): Page<ImmichAsset> {
-        val trimmed = query.trim()
-        if (trimmed.isEmpty()) return Page(emptyList(), null)
-        val key = trimmed.lowercase(Locale.ROOT)
-        cachedSearch(key)?.let { return it }
-        cancellationSignal?.throwIfCanceled()
-        val created = CompletableFuture<Page<ImmichAsset>>()
-        val existing = inFlightSearches.putIfAbsent(key, created)
-        val future = if (existing != null) {
-            existing
-        } else {
-            try {
-                searchExecutor.execute {
-                    try {
-                        val page = searchQueries.query {
-                            api.smartSearch(
-                                config = requireConfig(),
-                                query = trimmed,
-                                pageToken = null,
-                                pageSize = SEARCH_RESULT_LIMIT,
-                                cancellationSignal = null,
-                            )
-                        }
-                        val capped = Page(page.items.take(SEARCH_RESULT_LIMIT), null)
-                        remember(capped.items)
-                        synchronized(searchCacheLock) {
-                            searchCache[key] = Timed(System.currentTimeMillis(), capped)
-                        }
-                        created.complete(capped)
-                    } catch (error: Throwable) {
-                        created.completeExceptionally(error)
-                    } finally {
-                        inFlightSearches.remove(key, created)
-                    }
-                }
-            } catch (error: Throwable) {
-                inFlightSearches.remove(key, created)
-                created.completeExceptionally(error)
-            }
-            created
+    fun search(query: String, cancellationSignal: CancellationSignal? = null): Page<ImmichAsset> {
+        if (query.isBlank()) return Page(emptyList(), null)
+        val page = searchQueries.query {
+            api.smartSearch(requireConfig(), query.trim(), null, SEARCH_RESULT_LIMIT, cancellationSignal)
         }
-        return awaitFuture(future, cancellationSignal)
+        val items = page.items.take(SEARCH_RESULT_LIMIT)
+        remember(items)
+        return Page(items, null)
     }
 
     fun albums(cancellationSignal: CancellationSignal? = null): List<ImmichAlbum> =
         cached(albumCache) ?: synchronized(albumCacheLock) {
-            cached(albumCache) ?: remoteQueries.query {
+            cached(albumCache) ?: albumQueries.query {
                 api.albums(requireConfig(), cancellationSignal)
             }.also {
                 albumCache = Timed(System.currentTimeMillis(), it)
@@ -353,13 +307,8 @@ class ImmichRepository private constructor(context: Context) {
     ): List<ImmichPerson> {
         val trimmed = prefix.trim()
         if (trimmed.isEmpty()) return people(cancellationSignal)
-        // Android drops search suggestions slower than ~300ms. Filter the cached named-people list
-        // in memory whenever we already have it instead of hitting the network on every keystroke.
-        cached(peopleCache)
-            ?.takeIf { it.size < ImmichApi.PEOPLE_PAGE_SIZE }
-            ?.let { cachedPeople ->
-                return cachedPeople.filter { it.name.contains(trimmed, ignoreCase = true) }
-            }
+        // The first page may exclude unnamed or hidden faces and still have a next page.
+        // Its filtered size cannot tell us whether a name exists elsewhere in the library.
         return try {
             suggestionQueries.query { api.searchPeople(requireConfig(), trimmed, cancellationSignal) }
         } catch (error: ImmichApiException) {
@@ -594,53 +543,6 @@ class ImmichRepository private constructor(context: Context) {
         ?.takeIf { System.currentTimeMillis() - it.createdAtMillis < METADATA_CACHE_TTL_MS }
         ?.value
 
-    private fun cachedSearch(key: String): Page<ImmichAsset>? = synchronized(searchCacheLock) {
-        val entry = searchCache[key] ?: return null
-        if (System.currentTimeMillis() - entry.createdAtMillis < SEARCH_CACHE_TTL_MS) {
-            entry.value
-        } else {
-            searchCache.remove(key)
-            null
-        }
-    }
-
-    private fun <T> awaitFuture(
-        future: CompletableFuture<T>,
-        cancellationSignal: CancellationSignal?,
-    ): T {
-        if (future.isDone) return unwrapFuture(future)
-        cancellationSignal?.throwIfCanceled()
-        val currentThread = Thread.currentThread()
-        val waiting = AtomicBoolean(true)
-        cancellationSignal?.setOnCancelListener {
-            if (waiting.compareAndSet(true, false)) {
-                currentThread.interrupt()
-            }
-        }
-        return try {
-            unwrapFuture(future)
-        } catch (_: InterruptedException) {
-            if (cancellationSignal?.isCanceled == true) {
-                throw OperationCanceledException()
-            }
-            Thread.currentThread().interrupt()
-            throw OperationCanceledException()
-        } finally {
-            waiting.set(false)
-            cancellationSignal?.setOnCancelListener(null)
-            if (cancellationSignal?.isCanceled == true) {
-                Thread.interrupted()
-            }
-        }
-    }
-
-    private fun <T> unwrapFuture(future: CompletableFuture<T>): T = try {
-        future.get()
-    } catch (error: ExecutionException) {
-        val cause = error.cause
-        if (cause is Exception) throw cause else throw error
-    }
-
     /**
      * A single transient 404 or 403 — a server mid-upgrade, a proxy hiccup — used to strand the app
      * in periodic-refresh mode until the connection was set up again. Probe the stream now and then
@@ -716,7 +618,8 @@ class ImmichRepository private constructor(context: Context) {
         while (page < MAX_DELTA_PAGES) {
             val result = api.assetIdsTrashedSince(config, since, DELTA_TRASH_PAGE_SIZE, pageToken)
             trashed += result.items
-            pageToken = result.nextPageToken ?: break
+            pageToken = result.nextPageToken
+            if (pageToken == null) break
             page++
         }
         if (pageToken != null) {
@@ -751,12 +654,12 @@ class ImmichRepository private constructor(context: Context) {
         searchQueries.reset()
         suggestionQueries.reset()
         peopleQueries.reset()
+        albumQueries.reset()
+        personAssetQueries.reset()
     }
 
     private fun clearRuntimeCaches(clearFiles: Boolean) {
         synchronized(assetsLock) { assetsById.clear() }
-        synchronized(searchCacheLock) { searchCache.clear() }
-        inFlightSearches.clear()
         albumCache = null
         peopleCache = null
         if (clearFiles) diskCache.clear()
@@ -788,10 +691,6 @@ class ImmichRepository private constructor(context: Context) {
         // genuinely transient failure, is picked up without reconnecting.
         private const val SYNC_STREAM_RETRY_INTERVAL_MS = 24L * 60L * 60L * 1_000L
         const val SEARCH_RESULT_LIMIT = 50
-        private const val MAX_CACHED_SEARCHES = 16
-        private const val MAX_CONCURRENT_SEARCHES = 2
-        private const val SEARCH_CACHE_TTL_MS = 60_000L
-
         private const val DELTA_PROBE_PAGE_SIZE = 20
         private const val DELTA_TRASH_PAGE_SIZE = 500
         private const val MAX_DELTA_PAGES = 5

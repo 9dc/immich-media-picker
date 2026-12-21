@@ -43,7 +43,7 @@ The release and debug builds are separate Android apps. To move from a debug ins
 
 ## Build from source
 
-Requirements: JDK 17 and Android SDK 36.
+Requirements: JDK 21 (for Android 16 provider tests) and Android SDK 36.
 
 ```bash
 ./gradlew testDebugUnitTest assembleDebug lintDebug
