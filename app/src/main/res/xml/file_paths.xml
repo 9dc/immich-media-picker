@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <cache-path name="picked_media" path="immich_picked/" />
+    <cache-path name="doc_media" path="immich_docs/" />
+</paths>
