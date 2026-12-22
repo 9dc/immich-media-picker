@@ -23,16 +23,20 @@ A modern Android **CloudMediaProvider** & standalone media picker built with Kot
 Android restricts third-party `CloudMediaProvider` apps via an allowlist. To enable **Immich Picker** in Android's **Cloud media settings**, run via ADB (USB or Wireless Debugging):
 
 ```bash
-# For debug builds (com.immichpicker.app.debug):
+# For Release / Obtainium builds (com.immichpicker.app):
 adb shell device_config override mediaprovider cloud_media_feature_enabled true
 adb shell device_config override storage_native_boot cloud_media_feature_enabled true
-adb shell device_config override mediaprovider allowed_cloud_providers com.immichpicker.app.debug
-adb shell device_config override storage_native_boot allowed_cloud_providers com.immichpicker.app.debug
+adb shell device_config override mediaprovider allowed_cloud_providers com.immichpicker.app
+adb shell device_config override storage_native_boot allowed_cloud_providers com.immichpicker.app
 ```
 
-*(For release builds, replace `com.immichpicker.app.debug` with `com.immichpicker.app`.)*
+*(For local debug builds, use `com.immichpicker.app.debug`.)*
 
 Then open **Cloud media settings** (or tap **Cloud Settings** inside the app's Settings screen) and select **Immich Picker**.
+
+## Obtainium Auto-Updates
+
+Add `https://github.com/9dc/immich-media-picker` in **Obtainium**. Every tagged release (`v*`) automatically builds and attaches a consistently signed `immich-media-picker-vX.Y.Z.apk` release asset.
 
 ## Build & Test
 
