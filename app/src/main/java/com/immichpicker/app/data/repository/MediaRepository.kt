@@ -306,13 +306,19 @@ class MediaRepository(
         }
     }
 
+    /**
+     * @param maxRemoteResults When set, returns only the best remote hits as a single page. Needed for system
+     * pickers, which re-sort results by date: smart search ranks the whole library instead of filtering it,
+     * so without a cap recent but irrelevant items would end up on top.
+     */
     suspend fun searchUnified(
         query: String,
         mode: SearchMode,
         page: Int = 1,
         favoritesOnly: Boolean = false,
         allowImages: Boolean = true,
-        allowVideos: Boolean = true
+        allowVideos: Boolean = true,
+        maxRemoteResults: Int? = null
     ): UnifiedSearchResult = coroutineScope {
         val cleanQuery = query.trim()
         if (cleanQuery.isEmpty()) {
@@ -322,7 +328,7 @@ class MediaRepository(
         val config = preferences.config.value
         val typeParam = apiTypeParam(allowImages, allowVideos)
         val favParam = if (favoritesOnly) true else null
-        val pageSize = 150
+        val pageSize = maxRemoteResults ?: 150
 
         val localDeferred = async(Dispatchers.Default) {
             val allLocal = loadLocalMedia(allowImages, allowVideos)
@@ -405,7 +411,12 @@ class MediaRepository(
                 val fileHits = fileDeferred.await()
                     .filterNot { it.isTrashed }
                     .map { it.toMediaItem(config.serverUrl) }
-                remoteResults.addAll(fileHits)
+                if (maxRemoteResults != null) {
+                    // Filename hits go first so the cap keeps them, but may only take half the slots from smart hits
+                    remoteResults.addAll(0, fileHits.take(maxRemoteResults / 2))
+                } else {
+                    remoteResults.addAll(fileHits)
+                }
             }
 
             SearchMode.METADATA -> {
@@ -527,7 +538,7 @@ class MediaRepository(
                 remoteItems = filteredRemote,
                 localItems = allLocal,
                 localSha1Provider = { localScanner.computeBase64Sha1(it) }
-            )
+            ).take(maxRemoteResults ?: Int.MAX_VALUE)
         }
 
         val mergedSearch = withContext(Dispatchers.Default) {
@@ -537,7 +548,7 @@ class MediaRepository(
                 linkedRemote + localHits.filter { it.localId == null || it.localId !in matchedLocalIds }
             } else {
                 MediaDeduplicator.mergeAndDeduplicate(
-                    remoteItems = filteredRemote,
+                    remoteItems = filteredRemote.take(maxRemoteResults ?: Int.MAX_VALUE),
                     localItems = localHits,
                     sortDescending = true,
                     localSha1Provider = { localScanner.computeBase64Sha1(it) }
@@ -548,7 +559,7 @@ class MediaRepository(
         UnifiedSearchResult(
             items = mergedSearch,
             matchingPeople = peopleDeferred.await(),
-            nextPage = nextPage,
+            nextPage = if (maxRemoteResults == null) nextPage else null,
             remoteError = if (mergedSearch.isEmpty()) remoteError else null
         )
     }
@@ -690,5 +701,10 @@ class MediaRepository(
             return rawNextPage.toIntOrNull() ?: (currentPage + 1)
         }
         return if (returnedCount >= pageSize) currentPage + 1 else null
+    }
+
+    companion object {
+        /** Cap for search results handed to system pickers, which sort by date instead of relevance. */
+        const val SYSTEM_PICKER_SEARCH_LIMIT = 50
     }
 }

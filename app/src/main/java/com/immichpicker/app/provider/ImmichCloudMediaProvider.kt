@@ -28,6 +28,7 @@ import com.immichpicker.app.data.mapper.ImmichMapper.toPersonItem
 import com.immichpicker.app.data.model.MediaItem
 import com.immichpicker.app.data.model.MediaType
 import com.immichpicker.app.data.model.SearchMode
+import com.immichpicker.app.data.repository.MediaRepository
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.runBlocking
@@ -426,6 +427,8 @@ class ImmichCloudMediaProvider : CloudMediaProvider() {
         if (query.isEmpty()) return emptyMediaCursor(collectionId)
 
         val page = extras.getString(CloudMediaProviderContract.EXTRA_PAGE_TOKEN)?.toIntOrNull()?.coerceAtLeast(1) ?: 1
+        // Search returns a single capped page; the Photo Picker would otherwise fetch every page and sort it by date
+        if (page > 1) return emptyMediaCursor(collectionId)
         val (allowImages, allowVideos) = parseMimeFilter(extras)
         val syncGen = app.preferences.getCloudSyncGeneration()
 
@@ -439,43 +442,40 @@ class ImmichCloudMediaProvider : CloudMediaProvider() {
             val smart = app.repository.searchUnified(
                 query = query,
                 mode = SearchMode.SMART,
-                page = page,
                 allowImages = allowImages,
-                allowVideos = allowVideos
+                allowVideos = allowVideos,
+                maxRemoteResults = MediaRepository.SYSTEM_PICKER_SEARCH_LIMIT
             )
             // Keep remote & synced items (CloudMediaProvider only serves cloud IDs; local-only items are already searched by Android MediaProvider)
             var cloudItems = smart.items.filter { !it.remoteId.isNullOrBlank() }
 
-            // If Smart AI returned nothing on page 1, also try Metadata (city/country/camera/filename) & OCR!
-            var nextPage = smart.nextPage
-            if (cloudItems.isEmpty() && page == 1) {
+            // If Smart AI returned nothing, also try Metadata (city/country/camera/filename) & OCR!
+            if (cloudItems.isEmpty()) {
                 val meta = app.repository.searchUnified(
                     query = query,
                     mode = SearchMode.METADATA,
-                    page = 1,
                     allowImages = allowImages,
-                    allowVideos = allowVideos
+                    allowVideos = allowVideos,
+                    maxRemoteResults = MediaRepository.SYSTEM_PICKER_SEARCH_LIMIT
                 )
                 cloudItems = meta.items.filter { !it.remoteId.isNullOrBlank() }
-                nextPage = meta.nextPage
             }
-            if (cloudItems.isEmpty() && page == 1) {
+            if (cloudItems.isEmpty()) {
                 val ocr = app.repository.searchUnified(
                     query = query,
                     mode = SearchMode.OCR,
-                    page = 1,
                     allowImages = allowImages,
-                    allowVideos = allowVideos
+                    allowVideos = allowVideos,
+                    maxRemoteResults = MediaRepository.SYSTEM_PICKER_SEARCH_LIMIT
                 )
                 cloudItems = ocr.items.filter { !it.remoteId.isNullOrBlank() }
-                nextPage = ocr.nextPage
             }
 
             buildMediaCursor(
                 items = cloudItems,
                 collectionId = collectionId,
                 syncGeneration = syncGen,
-                nextPageToken = nextPage?.toString(),
+                nextPageToken = null,
                 honoredArgs = honoredArgs
             )
         } ?: emptyMediaCursor(collectionId)

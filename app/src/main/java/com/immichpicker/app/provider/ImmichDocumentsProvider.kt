@@ -16,6 +16,7 @@ import com.immichpicker.app.R
 import com.immichpicker.app.data.model.MediaItem
 import com.immichpicker.app.data.model.MediaSource
 import com.immichpicker.app.data.model.SearchMode
+import com.immichpicker.app.data.repository.MediaRepository
 import kotlinx.coroutines.runBlocking
 import java.io.File
 import java.io.FileNotFoundException
@@ -199,7 +200,7 @@ class ImmichDocumentsProvider : DocumentsProvider() {
             val search = app.repository.searchUnified(
                 query = query,
                 mode = SearchMode.SMART,
-                page = 1
+                maxRemoteResults = MediaRepository.SYSTEM_PICKER_SEARCH_LIMIT
             )
             search.items.forEach { addMediaItemRow(result, it) }
         }
