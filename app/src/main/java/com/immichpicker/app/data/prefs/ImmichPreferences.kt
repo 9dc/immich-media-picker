@@ -139,7 +139,7 @@ class ImmichPreferences(context: Context) {
         if (!cfg.isConfigured) return null
         val epoch = prefs.getInt(KEY_CLOUD_COLLECTION_EPOCH, 1)
         val hostHash = (cfg.serverUrl + "|" + cfg.userEmail).hashCode().toUInt().toString(16)
-        return "immich_${hostHash}_$epoch"
+        return "immich_${hostHash}_${epoch}_v$CLOUD_METADATA_VERSION"
     }
 
     fun getCloudSyncGeneration(): Long = prefs.getLong(KEY_CLOUD_SYNC_GENERATION, 1L).coerceAtLeast(1L)
@@ -174,6 +174,9 @@ class ImmichPreferences(context: Context) {
         private const val KEY_RECENT_SEARCHES = "recent_searches"
         private const val KEY_CLOUD_COLLECTION_EPOCH = "cloud_collection_epoch"
         private const val KEY_CLOUD_SYNC_GENERATION = "cloud_sync_generation"
+
+        /** Increase when synced metadata was wrong, so the Photo Picker drops its cached rows and syncs again. */
+        private const val CLOUD_METADATA_VERSION = 2
     }
 }
 

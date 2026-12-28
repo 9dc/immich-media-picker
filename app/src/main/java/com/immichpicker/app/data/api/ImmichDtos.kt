@@ -40,7 +40,8 @@ data class SearchMetadataRequestDto(
     val page: Int = 1,
     val size: Int = 250,
     val order: String = "desc",
-    val withExif: Boolean = true,
+    // No default on purpose: defaults are not serialized, and without this flag Immich omits the file size
+    val withExif: Boolean,
     val isTrashed: Boolean = false,
     val isArchived: Boolean? = null,
     val isFavorite: Boolean? = null,
@@ -61,7 +62,8 @@ data class SearchSmartRequestDto(
     val query: String,
     val page: Int = 1,
     val size: Int = 150,
-    val withExif: Boolean = true,
+    // No default on purpose: defaults are not serialized, and without this flag Immich omits the file size
+    val withExif: Boolean,
     val isTrashed: Boolean = false,
     val isFavorite: Boolean? = null,
     val type: String? = null,
